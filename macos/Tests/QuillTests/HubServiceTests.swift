@@ -162,6 +162,97 @@ final class HubServiceTests: XCTestCase {
         XCTAssertEqual(done.preview.count, 200)
     }
 
+    func testReconcileRebuildsSpeakerNamesFromTheFolders() async throws {
+        let dir = try makeSession(in: hub.root, name: "2026.11.21-0930", files: ["mic.caf"])
+        try writeRoomTranscript(in: dir)
+        // "speaker 7" was a label of an earlier transcription.
+        try SpeakerNames.write(["speaker 1": "Sam", "speaker 7": "Kim"], to: dir)
+        let untranscribed = try makeSession(in: hub.root, name: "2026.11.21-1000")
+        try SpeakerNames.write(["speaker 1": "Lee"], to: untranscribed)
+
+        await hub.service.reconcile()
+        let session = try XCTUnwrap(try hub.service.catalog.entry(named: "2026.11.21-0930")?.session)
+        XCTAssertEqual(session.speakers, ["speaker 1": "Sam"])
+        XCTAssertEqual(try hub.service.catalog.entry(named: "2026.11.21-1000")?.session.speakers, [:])
+        XCTAssertEqual(try hub.service.catalog.people().map(\.name), ["Sam"])
+
+        // A new catalog gets the names back from speakers.json.
+        try FileManager.default.removeItem(at: hub.catalogPath)
+        let rebuilt = HubService(root: hub.root, catalog: try HubCatalog(path: hub.catalogPath), device: TestHub.hubDevice) { _ in }
+        await rebuilt.reconcile()
+        XCTAssertEqual(try rebuilt.catalog.session(id: session.id)?.speakers, ["speaker 1": "Sam"])
+
+        // A file changed while the hub was down is a change at the next start.
+        try SpeakerNames.write(["speaker 2": "Lee"], to: dir)
+        let revision = try rebuilt.catalog.revision()
+        await rebuilt.reconcile()
+        let changed = try XCTUnwrap(try rebuilt.catalog.session(id: session.id))
+        XCTAssertEqual(changed.speakers, ["speaker 2": "Lee"])
+        XCTAssertGreaterThan(changed.revision, revision)
+    }
+
+    /// A rewritten transcript.json is a change at the next start, even when
+    /// every field of the session object stays the same.
+    func testReconcileSeesARewrittenTranscriptWithTheSamePreview() async throws {
+        let dir = try makeSession(in: hub.root, name: "2026.11.21-0930", files: ["mic.caf"])
+        try writeRoomTranscript(in: dir)
+        await hub.service.reconcile()
+        let first = try XCTUnwrap(try hub.service.catalog.entry(named: "2026.11.21-0930"))
+        XCTAssertEqual(first.transcriptHash, HubService.transcriptHash(in: dir))
+        XCTAssertEqual(first.transcriptHash?.count, 64)
+
+        await hub.service.reconcile()
+        XCTAssertEqual(try hub.service.catalog.revision(), first.session.revision)
+
+        var transcript = try XCTUnwrap(Transcript.read(in: dir))
+        transcript = Transcript(
+            engine: transcript.engine, model: transcript.model, created_at: "2026-12-01T00:00:00Z",
+            segments: transcript.segments)
+        try transcript.write(session: dir)
+        await hub.service.reconcile()
+        let second = try XCTUnwrap(try hub.service.catalog.entry(named: "2026.11.21-0930"))
+        XCTAssertEqual(second.session.preview, first.session.preview)
+        XCTAssertGreaterThan(second.session.revision, first.session.revision)
+        XCTAssertEqual(second.transcriptHash, HubService.transcriptHash(in: dir))
+    }
+
+    func testAFinishedTranscriptionRecordsTheTranscriptHash() async throws {
+        let dir = try makeSession(in: hub.root, name: "2026.11.21-0930", files: ["mic.caf"])
+        let queued = try await hub.service.index(dir)
+        XCTAssertNil(try hub.service.catalog.entry(named: dir.lastPathComponent)?.transcriptHash)
+        await hub.service.handle(.started(dir))
+        try writeRoomTranscript(in: dir)
+        await hub.service.handle(.finished(dir))
+        let entry = try XCTUnwrap(try hub.service.catalog.entry(named: dir.lastPathComponent))
+        XCTAssertEqual(entry.transcriptHash, HubService.transcriptHash(in: dir))
+        // Nothing changed on disk: a restart keeps the revision.
+        let revision = try hub.service.catalog.revision()
+        await hub.service.reconcile()
+        XCTAssertEqual(try hub.service.catalog.revision(), revision)
+        XCTAssertGreaterThan(revision, queued.revision)
+    }
+
+    /// A new transcription keeps speakers.json; the names apply to the labels
+    /// the new transcript still has.
+    func testATranscriptionKeepsTheNamesOfLabelsItStillHas() async throws {
+        let dir = try makeSession(in: hub.root, name: "2026.11.21-0930", files: ["mic.caf"])
+        try writeRoomTranscript(in: dir)
+        let session = try await hub.service.index(dir)
+        _ = try await hub.service.setSpeakers(id: session.id, names: ["speaker 1": "Sam", "speaker 3": "Kim"])
+
+        await hub.service.handle(.started(dir))
+        let transcript = Transcript(
+            engine: "nemotron", model: "test-model", created_at: "2026-11-22T10:00:00Z",
+            segments: [.init(speaker: "speaker 1", start_ms: 0, end_ms: 1000, text: "Again.")])
+        try transcript.write(session: dir)
+        await hub.service.handle(.finished(dir))
+
+        XCTAssertEqual(try hub.service.catalog.session(id: session.id)?.speakers, ["speaker 1": "Sam"])
+        XCTAssertEqual(SpeakerNames.read(in: dir), ["speaker 1": "Sam", "speaker 3": "Kim"])
+        let md = try String(contentsOf: dir.appendingPathComponent("transcript.md"), encoding: .utf8)
+        XCTAssertTrue(md.contains("**[0:00] Sam:** Again."), md)
+    }
+
     func testAnEventForAnUnknownFolderIndexesIt() async throws {
         let dir = try makeSession(in: hub.root, name: "2026.11.21-1100")
         await hub.service.handle(.started(dir))

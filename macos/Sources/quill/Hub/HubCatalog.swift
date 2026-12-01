@@ -10,10 +10,15 @@ import GRDB
 /// never misses a change.
 final class HubCatalog: Sendable {
     /// A catalog row: the API's session object plus the client's own folder
-    /// name.
+    /// name and a fingerprint of transcript.json.
     struct Entry: Equatable, Sendable {
         var session: HubSession
         var sourceName: String
+        /// SHA-256 of transcript.json, hex; nil without one. Not in the API:
+        /// it makes a rewritten transcript (`quill regroup`) a change even
+        /// when every API field stays the same, so clients that cache
+        /// transcripts by revision fetch it again.
+        var transcriptHash: String? = nil
     }
 
     static let defaultPath = Config.supportDir.appendingPathComponent("hub.sqlite")
@@ -72,6 +77,19 @@ final class HubCatalog: Sendable {
             try db.execute(
                 sql: "INSERT INTO hub_meta (key, value) VALUES ('catalog_id', ?)", arguments: [UUID().uuidString])
         }
+        migrator.registerMigration("v3-speakers") { db in
+            // Label → name as JSON text, from the folder's speakers.json.
+            try db.alter(table: "sessions") { t in
+                t.add(column: "speakers", .text).notNull().defaults(to: "{}")
+            }
+        }
+        migrator.registerMigration("v4-transcript-hash") { db in
+            // Existing rows start without one, so the first reconcile gives
+            // every transcribed session a new revision once.
+            try db.alter(table: "sessions") { t in
+                t.add(column: "transcript_hash", .text)
+            }
+        }
         return migrator
     }
 
@@ -108,6 +126,37 @@ final class HubCatalog: Sendable {
         }
     }
 
+    /// `GET /v1/people`: every speaker name in any session. Names that
+    /// differ only in case are one person, spelled as in the newest session.
+    func people() throws -> [Person] {
+        let rows = try db.read {
+            try Row.fetchAll($0, sql: "SELECT speakers, started FROM sessions WHERE speakers != '{}'")
+        }
+        var people: [String: Person] = [:]
+        for row in rows {
+            let started: String = row["started"]
+            var seen = Set<String>()
+            for name in Self.decodeSpeakers(row["speakers"]).values.sorted() {
+                let key = name.lowercased()
+                guard seen.insert(key).inserted else { continue }
+                var person = people[key] ?? Person(name: name, sessions: 0, last_seen: started)
+                person.sessions += 1
+                if started > person.last_seen {
+                    person.name = name
+                    person.last_seen = started
+                }
+                people[key] = person
+            }
+        }
+        return people.values.sorted { ($0.last_seen, $1.name) > ($1.last_seen, $0.name) }
+    }
+
+    struct Person: Codable, Equatable, Sendable {
+        var name: String
+        var sessions: Int
+        var last_seen: String
+    }
+
     func names() throws -> Set<String> {
         try db.read { Set(try String.fetchAll($0, sql: "SELECT name FROM sessions")) }
     }
@@ -131,12 +180,16 @@ final class HubCatalog: Sendable {
     }
 
     /// Change the row of the folder `name` in place; nil when there is none.
+    /// A non-nil `transcriptHash` replaces the row's.
     @discardableResult
-    func update(named name: String, _ change: @Sendable (inout HubSession) -> Void) throws -> HubSession? {
+    func update(
+        named name: String, transcriptHash: String? = nil, _ change: @Sendable (inout HubSession) -> Void
+    ) throws -> HubSession? {
         try db.write { db in
             guard var entry = try Self.fetchOne(db, "name = ?", [name]) else { return nil }
             let before = entry
             change(&entry.session)
+            if let transcriptHash { entry.transcriptHash = transcriptHash }
             if Self.sameContent(before, entry) { return before.session }
             return try self.store(entry, in: db)
         }
@@ -151,14 +204,15 @@ final class HubCatalog: Sendable {
             sql: """
                 INSERT OR REPLACE INTO sessions
                 (id, name, source_name, device_id, device_name, device_kind, title, started, duration_seconds,
-                 status, error, engine, model, preview, revision, updated)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 status, error, engine, model, preview, revision, updated, speakers, transcript_hash)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
             arguments: [
                 session.id, session.name, entry.sourceName, session.device.id, session.device.name,
                 session.device.kind.rawValue, session.title, session.started, session.duration_seconds,
                 session.status.rawValue, session.error, session.engine, session.model, session.preview,
-                session.revision, session.updated,
+                session.revision, session.updated, Self.encodeSpeakers(session.speakers),
+                entry.transcriptHash,
             ])
         return session
     }
@@ -188,10 +242,22 @@ final class HubCatalog: Sendable {
                 model: row["model"],
                 preview: row["preview"],
                 revision: row["revision"],
-                updated: row["updated"]
+                updated: row["updated"],
+                speakers: decodeSpeakers(row["speakers"])
             ),
-            sourceName: row["source_name"]
+            sourceName: row["source_name"],
+            transcriptHash: row["transcript_hash"]
         )
+    }
+
+    private static func encodeSpeakers(_ speakers: [String: String]) -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        return (try? encoder.encode(speakers)).map { String(decoding: $0, as: UTF8.self) } ?? "{}"
+    }
+
+    private static func decodeSpeakers(_ text: String) -> [String: String] {
+        (try? JSONDecoder().decode([String: String].self, from: Data(text.utf8))) ?? [:]
     }
 
     private static func sameContent(_ a: Entry, _ b: Entry) -> Bool {
