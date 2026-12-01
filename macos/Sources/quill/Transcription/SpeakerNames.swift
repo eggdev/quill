@@ -61,8 +61,11 @@ extension Transcript {
     }
 
     static func read(in dir: URL) -> Transcript? {
-        (try? Data(contentsOf: dir.appendingPathComponent("transcript.json")))
-            .flatMap { try? JSONDecoder().decode(Transcript.self, from: $0) }
+        read(at: dir.appendingPathComponent("transcript.json"))
+    }
+
+    static func read(at file: URL) -> Transcript? {
+        (try? Data(contentsOf: file)).flatMap { try? JSONDecoder().decode(Transcript.self, from: $0) }
     }
 
     /// Write transcript.json and transcript.md for the session in `dir`,

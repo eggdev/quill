@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// The hub's side of every session: where uploads are staged, how a commit
@@ -101,7 +102,14 @@ actor HubService {
             updated: "",
             speakers: SpeakerNames.applicable(SpeakerNames.read(in: dir), to: transcript)
         )
-        return HubCatalog.Entry(session: session, sourceName: sidecar.source_name)
+        return HubCatalog.Entry(
+            session: session, sourceName: sidecar.source_name, transcriptHash: transcriptHash(in: dir))
+    }
+
+    /// SHA-256 of the folder's transcript.json, hex; nil without one.
+    static func transcriptHash(in dir: URL) -> String? {
+        guard let data = try? Data(contentsOf: dir.appendingPathComponent("transcript.json")) else { return nil }
+        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
     static func preview(_ transcript: Transcript) -> String {
@@ -270,7 +278,7 @@ actor HubService {
                 try ensureIndexed(dir)
                 let transcript = Transcript.read(in: dir)
                 let speakers = SpeakerNames.applicable(SpeakerNames.read(in: dir), to: transcript)
-                try catalog.update(named: dir.lastPathComponent) {
+                try catalog.update(named: dir.lastPathComponent, transcriptHash: Self.transcriptHash(in: dir)) {
                     $0.status = .transcribed
                     $0.error = nil
                     $0.engine = transcript?.engine

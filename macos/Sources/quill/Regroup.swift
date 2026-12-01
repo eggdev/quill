@@ -10,7 +10,8 @@ struct Regroup: ParsableCommand {
         discussion: """
             Rewrites transcript.json and transcript.md of each session whose transcript is not \
             grouped yet. The first rewrite keeps the old file as transcript.json.bak. On the hub, \
-            restart quill afterwards so the catalog's previews follow.
+            restart quill afterwards: each rewritten session then gets a new revision, so clients \
+            fetch its transcript again.
             """
     )
 
@@ -39,10 +40,20 @@ struct Regroup: ParsableCommand {
         var changes: [Change] = []
         for dir in folders.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
             guard let transcript = Transcript.read(in: dir) else { continue }
-            let lines = Transcript.regrouped(transcript.segments)
-            guard lines != transcript.segments else { continue }
             let json = dir.appendingPathComponent("transcript.json")
             let backup = dir.appendingPathComponent("transcript.json.bak")
+            // A transcript grouped before the 60 s hard break is one segment
+            // per line already; only its original can be split again. Use the
+            // backup only when the transcript is exactly what the old rule
+            // made of it, never one transcribed again since.
+            var source = transcript.segments
+            if let original = Transcript.read(at: backup)?.segments,
+                Transcript.regrouped(original, hardBreakMs: .max) == transcript.segments
+            {
+                source = original
+            }
+            let lines = Transcript.regrouped(source)
+            guard lines != transcript.segments else { continue }
             if !fm.fileExists(atPath: backup.path) { try fm.copyItem(at: json, to: backup) }
             try Transcript(
                 engine: transcript.engine, model: transcript.model, created_at: transcript.created_at, segments: lines

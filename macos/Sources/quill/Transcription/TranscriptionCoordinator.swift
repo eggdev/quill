@@ -321,15 +321,17 @@ struct Transcript: Codable {
     /// a segment joins its speaker's current line while the gap from that
     /// line's end is at most `joinGapMs`, whatever other speakers say in
     /// between. A line that is already `sentenceBreakMs` long and ends a
-    /// sentence takes no more. Lines are sorted by start (stable). Applying
+    /// sentence takes no more, and neither does one `hardBreakMs` long. Lines are sorted by start (stable). Applying
     /// it again changes nothing.
-    static func regrouped(_ segments: [Segment]) -> [Segment] {
+    /// `hardBreakMs: .max` is the rule before the hard break, which
+    /// `quill regroup` needs to recognize its earlier output.
+    static func regrouped(_ segments: [Segment], hardBreakMs: Int = hardBreakMs) -> [Segment] {
         var lines: [Segment] = []
         var open: [String: Int] = [:]  // speaker → index of their current line
         for segment in segments.enumerated().sorted(by: { ($0.element.start_ms, $0.offset) < ($1.element.start_ms, $1.offset) })
             .map(\.element)
         {
-            if let i = open[segment.speaker], joins(segment, lines[i]) {
+            if let i = open[segment.speaker], joins(segment, lines[i], hardBreakMs: hardBreakMs) {
                 let line = lines[i]
                 let text = [line.text, segment.text].filter { !$0.isEmpty }.joined(separator: " ")
                 lines[i] = Segment(
@@ -346,9 +348,10 @@ struct Transcript: Codable {
 
     static let joinGapMs = 1500
     static let sentenceBreakMs = 30_000
+    static let hardBreakMs = 60_000
 
-    private static func joins(_ segment: Segment, _ line: Segment) -> Bool {
-        guard segment.start_ms - line.end_ms <= joinGapMs else { return false }
+    private static func joins(_ segment: Segment, _ line: Segment, hardBreakMs: Int) -> Bool {
+        guard segment.start_ms - line.end_ms <= joinGapMs, line.end_ms - line.start_ms < hardBreakMs else { return false }
         let endsSentence = line.text.trimmingCharacters(in: .whitespaces).last.map { ".?!".contains($0) } ?? false
         return !(line.end_ms - line.start_ms >= sentenceBreakMs && endsSentence)
     }

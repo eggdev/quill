@@ -192,6 +192,24 @@ final class TranscriptRegroupTests: XCTestCase {
             Transcript.regrouped([seg("me", 0, 30_000, "Done! "), seg("me", 30_000, 31_000, "More")]).count, 2)
     }
 
+    func testALineBreaksAtSixtySecondsWithoutASentenceEnd() {
+        let segments = (0..<8).map { seg("speaker 1", $0 * 10_000, $0 * 10_000 + 9_500, "and") }
+        let lines = Transcript.regrouped(segments)
+        XCTAssertEqual(
+            lines,
+            [
+                seg("speaker 1", 0, 69_500, "and and and and and and and"),
+                seg("speaker 1", 70_000, 79_500, "and"),
+            ])
+        XCTAssertEqual(Transcript.regrouped(lines), lines)
+        // The rule before the hard break keeps one line.
+        XCTAssertEqual(Transcript.regrouped(segments, hardBreakMs: .max).count, 1)
+        // Just under 60 s still joins.
+        XCTAssertEqual(
+            Transcript.regrouped([seg("me", 0, 59_999, "so"), seg("me", 60_000, 61_000, "on")]),
+            [seg("me", 0, 61_000, "so on")])
+    }
+
     func testOutputIsSortedByStartAndStable() {
         let segments = [
             seg("speaker 2", 5000, 6000, "later"), seg("speaker 1", 0, 1000, "first"), seg("speaker 3", 5000, 5500, "tie"),
@@ -268,5 +286,39 @@ final class RegroupCommandTests: XCTestCase {
         try Data("older".utf8).write(to: fragmented.appendingPathComponent("transcript.json.bak"))
         XCTAssertEqual(try Regroup.regroup(root: root).count, 1)
         XCTAssertEqual(try Data(contentsOf: fragmented.appendingPathComponent("transcript.json.bak")), Data("older".utf8))
+    }
+
+    /// Transcripts grouped before the 60 s hard break are grouped again from
+    /// their backup, once; a transcript made since is never replaced by it.
+    func testRegroupAppliesTheHardBreakFromTheBackup() throws {
+        let root = try makeTempDir(self)
+        let words = Transcript(
+            engine: "nemotron", model: "m", created_at: "2026-12-01T10:00:00Z",
+            segments: (0..<8).map { .init(speaker: "speaker 1", start_ms: $0 * 10_000, end_ms: $0 * 10_000 + 9_500, text: "and") })
+        let oldRule = Transcript(
+            engine: words.engine, model: words.model, created_at: words.created_at,
+            segments: Transcript.regrouped(words.segments, hardBreakMs: .max))
+        XCTAssertEqual(oldRule.segments.count, 1)
+
+        let early = try makeSession(in: root, name: "2026.12.01-0930", files: ["mic.caf"])
+        try words.write(to: early)
+        try FileManager.default.copyItem(
+            at: early.appendingPathComponent("transcript.json"), to: early.appendingPathComponent("transcript.json.bak"))
+        try oldRule.write(to: early)
+
+        // Transcribed again after the first regroup: its backup is stale.
+        let again = try makeSession(in: root, name: "2026.12.01-1100", files: ["mic.caf"])
+        try words.write(to: again)
+        try FileManager.default.copyItem(
+            at: again.appendingPathComponent("transcript.json"), to: again.appendingPathComponent("transcript.json.bak"))
+        let newer = Transcript(
+            engine: "nemotron", model: "m", created_at: "2026-12-02T10:00:00Z",
+            segments: [.init(speaker: "speaker 1", start_ms: 0, end_ms: 90_000, text: "one long segment")])
+        try newer.write(to: again)
+
+        XCTAssertEqual(try Regroup.regroup(root: root), [.init(session: "2026.12.01-0930", before: 1, after: 2)])
+        XCTAssertEqual(Transcript.read(in: early)?.segments, Transcript.regrouped(words.segments))
+        XCTAssertEqual(Transcript.read(in: again)?.segments, newer.segments)
+        XCTAssertEqual(try Regroup.regroup(root: root), [])
     }
 }

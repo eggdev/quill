@@ -10,10 +10,12 @@
   `transcript.json` keeps its labels.
 - Transcripts now come in readable lines: each speaker's segments join while
   that speaker pauses 1.5 s or less, even when others talk over them, and a
-  line of 30 s or more ends at its next sentence end. Before, a room
-  recording could have a line for every one or two words. `quill regroup`
-  does the same once for transcripts made before (restart the hub
-  afterwards so its previews follow).
+  line of 30 s or more ends at its next sentence end; no line is longer than
+  60 s. Before, a room recording could have a line for every one or two
+  words. `quill regroup` does the same once for transcripts made before.
+  Restart the hub afterwards: the catalog now keeps a hash of each
+  `transcript.json`, so a rewritten transcript gets a new revision at start
+  and clients fetch it again.
 - Added the hub (ADR-004, `docs/hub-api.md`): one always-on Mac with
   `hub.serve` keeps every recording, transcribes it, and serves an HTTP API on
   `127.0.0.1` for `tailscale serve` to publish on the tailnet. A SQLite

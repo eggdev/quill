@@ -104,6 +104,7 @@ final class HubCatalogTests: XCTestCase {
         try old.close()
 
         let migrated = try HubCatalog(path: path)
+        XCTAssertNil(try migrated.entry(named: "a")?.transcriptHash)
         let session = try XCTUnwrap(try migrated.session(id: "A"))
         XCTAssertEqual(session.speakers, [:])
         XCTAssertEqual(session.revision, 1)

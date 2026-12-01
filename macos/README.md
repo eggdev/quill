@@ -235,7 +235,7 @@ when people talk over each other their words interleave. Before it writes
 `transcript.json`, quill joins each speaker's segments into lines: a segment
 joins its speaker's line while it starts at most 1.5 s after that line ends,
 even when others speak in between. A line that is 30 s long or more ends at
-its next `.`, `?` or `!`.
+its next `.`, `?` or `!`, and a line ends at 60 s in any case.
 
 Transcripts made before this change are not grouped. Run this once, on the
 hub or on any Mac with transcripts:
@@ -247,8 +247,11 @@ quill regroup --out <dir>    # another recordings root
 
 It rewrites `transcript.json` and `transcript.md` (with names) of each session
 whose transcript is not grouped yet, and keeps the first original as
-`transcript.json.bak`. Running it again changes nothing. On the hub, restart
-quill afterwards: the catalog's previews update at start.
+`transcript.json.bak`. Running it again changes nothing. A transcript grouped
+before the 60 s limit is grouped again from its backup, unless it was
+transcribed again since. On the hub, restart quill afterwards: at start, each
+session whose `transcript.json` changed gets a new revision, so clients fetch
+its transcript again.
 
 On the hub, `transcription.enabled` must stay on; `quill doctor` fails the
 `hub` check otherwise. A Mac with neither key set works on its own, as before. The role is read at

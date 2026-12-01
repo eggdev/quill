@@ -114,26 +114,21 @@ final class Library {
     {
         guard let id = recording.hubID, let hub = HubSettings.baseURL else { throw HubClient.Failure.status(0) }
         let result = try await HubClient.setSpeakers(HubAPI(base: hub), id: id, names: names)
-        if case .saved(let session) = result { await take(session, namedAt: recording.revision, hub: hub) }
+        if case .saved(let session) = result { await take(session, hub: hub) }
         return result
     }
 
-    /// A session the hub sent back after only its names changed.
-    private func take(_ session: HubSession, namedAt old: Int?, hub: URL) async {
+    /// The session the hub sent back for a save. Its names show at once.
+    /// The cached transcript keeps the revision it was fetched at, so it
+    /// counts as out of date and is fetched again: the hub may have changed
+    /// the session (a new transcript) between the revision that was named
+    /// and this one, and nothing here can prove it didn't. Offline, the
+    /// older copy still shows.
+    private func take(_ session: HubSession, hub: URL) async {
         // The list may have moved to another hub while the save was out.
         guard hub == syncedHub, HubSettings.baseURL == hub, sync.update(session) else { return }
         let state = sync
-        let id = session.id
-        let new = session.revision
-        // transcript.json doesn't change with names, so a transcript cached
-        // at the revision that was named is current at the new one too.
-        await Task.detached {
-            HubCache.save(state, hub: hub)
-            if let old, let cached = HubCache.transcript(id: id), cached.revision == old {
-                HubCache.save(cached.transcript, id: id, revision: new)
-            }
-        }.value
-        if let old, texts[id]?.revision == old { texts[id]?.revision = new }
+        await Task.detached { HubCache.save(state, hub: hub) }.value
         publish()
     }
 

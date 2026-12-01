@@ -10,10 +10,15 @@ import GRDB
 /// never misses a change.
 final class HubCatalog: Sendable {
     /// A catalog row: the API's session object plus the client's own folder
-    /// name.
+    /// name and a fingerprint of transcript.json.
     struct Entry: Equatable, Sendable {
         var session: HubSession
         var sourceName: String
+        /// SHA-256 of transcript.json, hex; nil without one. Not in the API:
+        /// it makes a rewritten transcript (`quill regroup`) a change even
+        /// when every API field stays the same, so clients that cache
+        /// transcripts by revision fetch it again.
+        var transcriptHash: String? = nil
     }
 
     static let defaultPath = Config.supportDir.appendingPathComponent("hub.sqlite")
@@ -76,6 +81,13 @@ final class HubCatalog: Sendable {
             // Label → name as JSON text, from the folder's speakers.json.
             try db.alter(table: "sessions") { t in
                 t.add(column: "speakers", .text).notNull().defaults(to: "{}")
+            }
+        }
+        migrator.registerMigration("v4-transcript-hash") { db in
+            // Existing rows start without one, so the first reconcile gives
+            // every transcribed session a new revision once.
+            try db.alter(table: "sessions") { t in
+                t.add(column: "transcript_hash", .text)
             }
         }
         return migrator
@@ -168,12 +180,16 @@ final class HubCatalog: Sendable {
     }
 
     /// Change the row of the folder `name` in place; nil when there is none.
+    /// A non-nil `transcriptHash` replaces the row's.
     @discardableResult
-    func update(named name: String, _ change: @Sendable (inout HubSession) -> Void) throws -> HubSession? {
+    func update(
+        named name: String, transcriptHash: String? = nil, _ change: @Sendable (inout HubSession) -> Void
+    ) throws -> HubSession? {
         try db.write { db in
             guard var entry = try Self.fetchOne(db, "name = ?", [name]) else { return nil }
             let before = entry
             change(&entry.session)
+            if let transcriptHash { entry.transcriptHash = transcriptHash }
             if Self.sameContent(before, entry) { return before.session }
             return try self.store(entry, in: db)
         }
@@ -188,14 +204,15 @@ final class HubCatalog: Sendable {
             sql: """
                 INSERT OR REPLACE INTO sessions
                 (id, name, source_name, device_id, device_name, device_kind, title, started, duration_seconds,
-                 status, error, engine, model, preview, revision, updated, speakers)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 status, error, engine, model, preview, revision, updated, speakers, transcript_hash)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
             arguments: [
                 session.id, session.name, entry.sourceName, session.device.id, session.device.name,
                 session.device.kind.rawValue, session.title, session.started, session.duration_seconds,
                 session.status.rawValue, session.error, session.engine, session.model, session.preview,
                 session.revision, session.updated, Self.encodeSpeakers(session.speakers),
+                entry.transcriptHash,
             ])
         return session
     }
@@ -228,7 +245,8 @@ final class HubCatalog: Sendable {
                 updated: row["updated"],
                 speakers: decodeSpeakers(row["speakers"])
             ),
-            sourceName: row["source_name"]
+            sourceName: row["source_name"],
+            transcriptHash: row["transcript_hash"]
         )
     }
 

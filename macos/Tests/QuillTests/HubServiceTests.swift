@@ -191,6 +191,47 @@ final class HubServiceTests: XCTestCase {
         XCTAssertGreaterThan(changed.revision, revision)
     }
 
+    /// A rewritten transcript.json is a change at the next start, even when
+    /// every field of the session object stays the same.
+    func testReconcileSeesARewrittenTranscriptWithTheSamePreview() async throws {
+        let dir = try makeSession(in: hub.root, name: "2026.11.21-0930", files: ["mic.caf"])
+        try writeRoomTranscript(in: dir)
+        await hub.service.reconcile()
+        let first = try XCTUnwrap(try hub.service.catalog.entry(named: "2026.11.21-0930"))
+        XCTAssertEqual(first.transcriptHash, HubService.transcriptHash(in: dir))
+        XCTAssertEqual(first.transcriptHash?.count, 64)
+
+        await hub.service.reconcile()
+        XCTAssertEqual(try hub.service.catalog.revision(), first.session.revision)
+
+        var transcript = try XCTUnwrap(Transcript.read(in: dir))
+        transcript = Transcript(
+            engine: transcript.engine, model: transcript.model, created_at: "2026-12-01T00:00:00Z",
+            segments: transcript.segments)
+        try transcript.write(session: dir)
+        await hub.service.reconcile()
+        let second = try XCTUnwrap(try hub.service.catalog.entry(named: "2026.11.21-0930"))
+        XCTAssertEqual(second.session.preview, first.session.preview)
+        XCTAssertGreaterThan(second.session.revision, first.session.revision)
+        XCTAssertEqual(second.transcriptHash, HubService.transcriptHash(in: dir))
+    }
+
+    func testAFinishedTranscriptionRecordsTheTranscriptHash() async throws {
+        let dir = try makeSession(in: hub.root, name: "2026.11.21-0930", files: ["mic.caf"])
+        let queued = try await hub.service.index(dir)
+        XCTAssertNil(try hub.service.catalog.entry(named: dir.lastPathComponent)?.transcriptHash)
+        await hub.service.handle(.started(dir))
+        try writeRoomTranscript(in: dir)
+        await hub.service.handle(.finished(dir))
+        let entry = try XCTUnwrap(try hub.service.catalog.entry(named: dir.lastPathComponent))
+        XCTAssertEqual(entry.transcriptHash, HubService.transcriptHash(in: dir))
+        // Nothing changed on disk: a restart keeps the revision.
+        let revision = try hub.service.catalog.revision()
+        await hub.service.reconcile()
+        XCTAssertEqual(try hub.service.catalog.revision(), revision)
+        XCTAssertGreaterThan(revision, queued.revision)
+    }
+
     /// A new transcription keeps speakers.json; the names apply to the labels
     /// the new transcript still has.
     func testATranscriptionKeepsTheNamesOfLabelsItStillHas() async throws {

@@ -223,7 +223,7 @@ private struct SpeakerNameEditor: View {
     private var problem: String? {
         switch SpeakerName.problem(name) {
         case .tooLong?: "A name can have up to \(SpeakerName.maxLength) characters."
-        case .controlCharacter?: "A name can't have line breaks or invisible characters."
+        case .controlCharacter?: "A name can't have line breaks or control characters."
         case nil: nil
         }
     }
