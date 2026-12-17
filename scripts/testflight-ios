@@ -1,0 +1,169 @@
+#!/bin/sh
+# Archive Quill for iPhone and upload it to TestFlight.
+#
+#   ./scripts/testflight-ios
+#
+# Uses the App Store Connect API key from ~/.config/apple-signing/appstore-api-key.json
+# (or QUILL_ASC_KEY_PATH / QUILL_ASC_KEY_ID / QUILL_ASC_ISSUER_ID) with Xcode automatic
+# cloud signing, and auto-increments the build number above the latest build on ASC.
+set -eu
+
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+repo_root=$(dirname -- "$script_dir")
+ios_dir="$repo_root/ios"
+local_config="$ios_dir/Config/Local.xcconfig"
+bundle_id=com.eggdev.quill
+api_key_json=${QUILL_ASC_API_KEY_JSON:-"$HOME/.config/apple-signing/appstore-api-key.json"}
+
+fail() {
+    printf '%s\n' "$@" >&2
+    exit 1
+}
+
+work_dir=$(mktemp -d "${TMPDIR:-/tmp}/quill-testflight.XXXXXX")
+trap 'rm -rf "$work_dir"' EXIT
+
+# 1. Resolve App Store Connect API key credentials.
+asc_key_path=${QUILL_ASC_KEY_PATH:-}
+asc_key_id=${QUILL_ASC_KEY_ID:-}
+asc_issuer_id=${QUILL_ASC_ISSUER_ID:-}
+
+if [ -z "$asc_key_path" ] || [ -z "$asc_key_id" ] || [ -z "$asc_issuer_id" ]; then
+    [ -f "$api_key_json" ] || fail "No App Store Connect API key found at $api_key_json." \
+        "Set QUILL_ASC_KEY_PATH, QUILL_ASC_KEY_ID, and QUILL_ASC_ISSUER_ID (or QUILL_ASC_API_KEY_JSON)."
+    asc_key_path="$work_dir/AuthKey.p8"
+    eval "$(python3 - "$api_key_json" "$asc_key_path" <<'PY'
+import json, os, shlex, sys
+cfg = json.load(open(sys.argv[1]))
+key_id = cfg["key_id"]
+issuer_id = cfg["issuer_id"]
+if cfg.get("key"):
+    fd = os.open(sys.argv[2], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(cfg["key"])
+    key_path = sys.argv[2]
+else:
+    key_path = os.path.expanduser(cfg["key_path"])
+print(f"asc_key_id={shlex.quote(key_id)}")
+print(f"asc_issuer_id={shlex.quote(issuer_id)}")
+print(f"asc_key_path={shlex.quote(key_path)}")
+PY
+    )"
+fi
+
+# 2. Resolve Apple Developer Team ID.
+team=${QUILL_TEAM_ID:-}
+if [ -z "$team" ] && [ -f "$local_config" ]; then
+    team=$(sed -n 's/^[[:space:]]*DEVELOPMENT_TEAM[[:space:]]*=[[:space:]]*\([A-Z0-9]*\).*/\1/p' "$local_config" | tail -n 1)
+fi
+if [ -z "$team" ]; then
+    for f in "$HOME/.config/apple-signing"/ios-distribution-*.json; do
+        [ -f "$f" ] || continue
+        team=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("teamId",""))' "$f")
+        [ -n "$team" ] && break
+    done
+fi
+[ -n "$team" ] || fail "No Apple Developer team ID found. Set QUILL_TEAM_ID or ios/Config/Local.xcconfig."
+
+# 3. Query App Store Connect for the app record and next build number.
+next_build=${QUILL_BUILD_NUMBER:-}
+if [ -z "$next_build" ]; then
+    next_build=$(python3 - "$asc_key_path" "$asc_key_id" "$asc_issuer_id" "$bundle_id" <<'PY'
+import base64, json, subprocess, sys, time, urllib.error, urllib.request
+
+key_path, key_id, issuer_id, bundle_id = sys.argv[1:5]
+header = base64.urlsafe_b64encode(json.dumps({"alg": "ES256", "kid": key_id, "typ": "JWT"}, separators=(",", ":")).encode()).rstrip(b"=")
+now = int(time.time())
+payload = base64.urlsafe_b64encode(json.dumps({"iss": issuer_id, "iat": now, "exp": now + 600, "aud": "appstoreconnect-v1"}, separators=(",", ":")).encode()).rstrip(b"=")
+signing_input = header + b"." + payload
+der = subprocess.check_output(["openssl", "dgst", "-sha256", "-sign", key_path], input=signing_input)
+idx = 2 if der[1] < 0x80 else 2 + (der[1] & 0x7F)
+r_len = der[idx + 1]; r = der[idx + 2:idx + 2 + r_len]; idx = idx + 2 + r_len
+s_len = der[idx + 1]; s = der[idx + 2:idx + 2 + s_len]
+raw_sig = r.lstrip(b"\x00").rjust(32, b"\x00") + s.lstrip(b"\x00").rjust(32, b"\x00")
+token = (signing_input + b"." + base64.urlsafe_b64encode(raw_sig).rstrip(b"=")).decode()
+
+def get(path):
+    req = urllib.request.Request("https://api.appstoreconnect.apple.com" + path, headers={"Authorization": "Bearer " + token})
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        return json.loads(resp.read())
+
+apps = get(f"/v1/apps?filter[bundleId]={bundle_id}").get("data", [])
+if not apps:
+    sys.exit(f"No App Store Connect app record found for {bundle_id}.")
+app_id = apps[0]["id"]
+builds = get(f"/v1/builds?filter[app]={app_id}&limit=50").get("data", [])
+highest = 0
+for b in builds:
+    try:
+        highest = max(highest, int(b["attributes"]["version"]))
+    except (KeyError, ValueError):
+        pass
+print(highest + 1)
+PY
+    ) || exit 1
+fi
+
+archive_path="$work_dir/Quill.xcarchive"
+export_plist="$work_dir/ExportOptions.plist"
+export_dir="$work_dir/export"
+derived="$ios_dir/.build/xcode-testflight"
+mkdir -p "$ios_dir/.build"
+archive_log="$ios_dir/.build/testflight-archive.log"
+export_log="$ios_dir/.build/testflight-export.log"
+
+cat >"$export_plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>destination</key>
+    <string>upload</string>
+    <key>method</key>
+    <string>app-store-connect</string>
+    <key>signingStyle</key>
+    <string>automatic</string>
+    <key>teamID</key>
+    <string>$team</string>
+    <key>uploadSymbols</key>
+    <true/>
+</dict>
+</plist>
+EOF
+
+# 4. Archive for iOS.
+printf 'archiving Quill (build %s, team %s)...\n' "$next_build" "$team"
+if ! xcodebuild -project "$ios_dir/Quill.xcodeproj" \
+    -scheme Quill \
+    -configuration Release \
+    -destination 'generic/platform=iOS' \
+    -derivedDataPath "$derived" \
+    -archivePath "$archive_path" \
+    -allowProvisioningUpdates \
+    -authenticationKeyPath "$asc_key_path" \
+    -authenticationKeyID "$asc_key_id" \
+    -authenticationKeyIssuerID "$asc_issuer_id" \
+    DEVELOPMENT_TEAM="$team" \
+    CURRENT_PROJECT_VERSION="$next_build" \
+    CODE_SIGNING_ALLOWED=NO \
+    archive >"$archive_log" 2>&1; then
+    grep -E 'error:|BUILD FAILED|ARCHIVE FAILED' "$archive_log" | sort -u | head -20 >&2
+    fail "Archive failed. Full log: $archive_log"
+fi
+
+# 5. Sign via Xcode Cloud Signing and upload to TestFlight.
+# Put /usr/bin first so Xcode's /usr/bin/rsync -E does not invoke Homebrew rsync.
+printf 'signing and uploading Quill build %s to TestFlight...\n' "$next_build"
+if ! PATH="/usr/bin:/bin:/usr/sbin:/sbin:$PATH" xcodebuild -exportArchive \
+    -archivePath "$archive_path" \
+    -exportPath "$export_dir" \
+    -exportOptionsPlist "$export_plist" \
+    -allowProvisioningUpdates \
+    -authenticationKeyPath "$asc_key_path" \
+    -authenticationKeyID "$asc_key_id" \
+    -authenticationKeyIssuerID "$asc_issuer_id" >"$export_log" 2>&1; then
+    grep -E 'error:|EXPORT FAILED' "$export_log" | sort -u | head -20 >&2
+    fail "TestFlight upload failed. Full log: $export_log"
+fi
+
+printf 'uploaded Quill build %s to TestFlight!\n' "$next_build"

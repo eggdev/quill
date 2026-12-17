@@ -31,6 +31,20 @@ After the first install, the iPhone can be on the same Wi-Fi as the Mac
 instead of on the cable. An app signed by a paid developer team runs for one
 year, then needs a new install. A free team's app runs for 7 days.
 
+### TestFlight
+
+To upload a new build to TestFlight over the air (using Xcode Cloud Signing and
+the App Store Connect API key in `~/.config/apple-signing/appstore-api-key.json`
+or `QUILL_ASC_KEY_PATH` / `QUILL_ASC_KEY_ID` / `QUILL_ASC_ISSUER_ID`):
+
+```sh
+./scripts/testflight-ios
+```
+
+The script queries App Store Connect for the latest build number, increments it,
+archives `Quill` and `QuillWidgetsExtension`, signs via Xcode Cloud Signing, and
+uploads directly to TestFlight.
+
 ### Signing
 
 - Your team ID is not in git. The script finds it from your development
