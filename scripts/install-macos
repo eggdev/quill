@@ -12,6 +12,10 @@ if [ ! -x "$binary" ]; then
 fi
 
 install -d "$install_dir"
-install -m 755 "$binary" "$install_dir/quill"
+tmp="$install_dir/quill.new.$$"
+trap 'rm -f "$tmp"' EXIT
+install -m 755 "$binary" "$tmp"
+mv -f "$tmp" "$install_dir/quill"
+trap - EXIT
 
 printf 'installed quill to %s/quill\n' "$install_dir"
