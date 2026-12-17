@@ -116,6 +116,18 @@ the label.
 - Saved names are kept with the session list, so they show offline too.
   Names given on another device appear after the next refresh.
 
+## Notes
+
+Switch to the **Notes** tab to write and edit manual notes alongside your
+recordings.
+
+- Notes save immediately on this iPhone and sync with your hub in the
+  background, so creating, editing, and deleting work offline too.
+- Notes from your Macs and this iPhone appear together, grouped by day, with
+  full-text search over titles and bodies.
+- Cached notes and pending local changes are stored in
+  `Application Support/Hub/` (`notes-library.json` and `notes-pending.json`).
+
 ## Develop
 
 ```sh

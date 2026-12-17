@@ -7,7 +7,7 @@ struct Quill: ParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "quill",
         abstract: "Local meeting recorder + transcriber. Records mic and system audio as two tracks, then transcribes on-device.",
-        subcommands: [Run.self, Doctor.self, Install.self, Regroup.self],
+        subcommands: [Run.self, Doctor.self, Install.self, Regroup.self, NoteCommand.self],
         defaultSubcommand: Run.self
     )
 }
@@ -44,6 +44,7 @@ struct Run: ParsableCommand {
         app.setActivationPolicy(.accessory)
 
         let controller = AppController(root: root)
+        NotesWindowController.ensureStandardMainMenu { controller.shutdown() }
 
         let sigint = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
         sigint.setEventHandler {
@@ -103,6 +104,7 @@ final class AppController {
     private let role = Config.hubRole()
     private var hub: HubService?
     private var uploader: HubUploader?
+    private var notesWindow: NotesWindowController?
     private var requestedCalendarAccess = false
     /// "Hide until next recording" from the indicator's menu.
     private var indicatorSuppressed = false
@@ -111,6 +113,8 @@ final class AppController {
         self.root = root
         menuBar.onToggle = { [weak self] in self?.toggle() }
         menuBar.onOpenFolder = { [weak self] in self?.openFolder() }
+        menuBar.onNewNote = { [weak self] in self?.openNewNote() }
+        menuBar.onOpenNotes = { [weak self] in self?.openNotes() }
         menuBar.onQuit = { [weak self] in self?.shutdown() }
         menuBar.onModeChange = { [weak self] in self?.setCalendarMode($0) }
         menuBar.update(.idle)
@@ -492,6 +496,32 @@ final class AppController {
     private func openFolder() {
         try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         NSWorkspace.shared.open(root)
+    }
+
+    private func openNewNote() {
+        ensureNotesWindow().showNewNote()
+    }
+
+    private func openNotes() {
+        ensureNotesWindow().showNotes()
+    }
+
+    private func ensureNotesWindow() -> NotesWindowController {
+        if let notesWindow { return notesWindow }
+        let backend: NotesWindowController.Backend
+        switch role {
+        case .hub:
+            backend = .hub(root: root) { [weak self] in self?.hub }
+        case .standalone:
+            backend = .standalone(root: root)
+        case .client(let url):
+            backend = .client(url)
+        }
+        let controller = NotesWindowController(backend: backend) { [weak self] in
+            self?.shutdown()
+        }
+        notesWindow = controller
+        return controller
     }
 
     private static func metaMeeting(_ m: Meeting) -> SessionMeta.Meeting {

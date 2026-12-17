@@ -138,6 +138,22 @@ speaker-identification model. CAF on purpose: unlike m4a, it needs no
 finalization pass — if the process dies mid-meeting, everything already
 written is still readable.
 
+## Manual notes
+
+You can write plain-text / Markdown notes alongside recordings. Notes live in
+`<recordings>/notes/<yyyy.MM.dd-HHmm[-deviceTag]>/` as `note.md` (body) and
+`note.json` (metadata), keeping everything in one archive without mixing into
+recording folders. See [ADR-006](../docs/decisions/006-notes.md).
+
+- **Menu bar:** choose **New note…** (`⌘N`) or **Notes…** to write, search,
+  edit, and delete notes directly in a native window.
+- **CLI:** use `quill note new [--title <title>] [body...]` (or pipe stdin),
+  `quill note list`, `quill note show <id-or-name>`, and
+  `quill note delete <id-or-name>`.
+- **Hub sync:** on a hub or client Mac, notes sync through `/v1/notes` and
+  share the hub's revision counter with sessions. Direct edits to `note.md` on
+  the hub Mac are picked up on restart.
+
 ## Hub and clients
 
 One always-on Mac, such as a Mac mini, can be the **hub**. It keeps every
@@ -383,6 +399,10 @@ quill                        # run the menu-bar daemon (^C to quit)
 quill run --out <dir>        # custom recordings root (default ~/Recordings)
 quill doctor                 # check permissions, recordings folder, models, calendar, hub
 quill regroup                # join short transcript segments into lines (once, after upgrading)
+quill note new [--title …]   # create a manual note (or pipe stdin)
+quill note list              # list manual notes
+quill note show <id|name>    # show a manual note
+quill note delete <id|name>  # delete a manual note
 quill install --launch-at-login
 quill install --uninstall
 ```

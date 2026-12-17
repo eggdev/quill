@@ -6,7 +6,6 @@ struct RecordingView: View {
     let recorder: Recorder
     @State private var query = ""
     @State private var showingSettings = false
-    @Environment(\.scenePhase) private var scenePhase
 
     private var library: Library { recorder.library }
 
@@ -76,15 +75,6 @@ struct RecordingView: View {
                 RecordingDetailView(recording: recording, library: library)
             }
             .refreshable { await library.refresh() }
-            .task(id: scenePhase) {
-                // Transcripts arrive from the hub whenever it gets to them;
-                // look again every 20 s while the app is open.
-                guard scenePhase == .active else { return }
-                while !Task.isCancelled {
-                    await library.refresh()
-                    try? await Task.sleep(for: .seconds(20))
-                }
-            }
         }
     }
 }

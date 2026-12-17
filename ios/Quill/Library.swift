@@ -17,17 +17,49 @@ final class Library {
         case unreachable
     }
 
+    enum NoteSaveError: LocalizedError {
+        case emptyNote
+        case invalidTitle
+        case conflict
+        case storageFailed(Error)
+
+        var errorDescription: String? {
+            switch self {
+            case .emptyNote: "Write a title or body to save this note."
+            case .invalidTitle: "Title can have up to \(NoteTitle.maxTitleLength) characters and no line breaks."
+            case .conflict: "This note was deleted on another device. Save it as a new note or discard it."
+            case .storageFailed: "Couldn't save this note to local storage. Try again."
+            }
+        }
+    }
+
     private(set) var recordings: [RecordingSummary] = []
+    private(set) var notes: [NoteSummary] = []
     private(set) var hubState: HubState
+    /// True when the configured hub does not implement `/v1/notes`.
+    private(set) var notesUnsupported = false
     /// The first refresh has finished, so an empty list really is empty.
     private(set) var loaded = false
 
     private var local: [LocalSession] = []
     private var sync = HubSyncState()
+    private var noteSync = HubNoteSyncState()
+    private var pendingStore = HubCache.PendingNotesStore()
+    private var pendingStoreLoaded = false
+    private var noteSyncTask: Task<Void, Never>?
+    private var noteSyncNeedsAnotherPass = false
+    private var inFlightNoteIDs: Set<String> = []
+    /// Local-only note IDs whose create `PUT` has been attempted against the
+    /// current hub, so deleting them must queue a hub `DELETE` even if the
+    /// create hasn't been confirmed yet.
+    private var attemptedCreateIDs: Set<String> = []
     private var texts: [String: HubCache.Text] = [:]
-    /// The hub `sync` came from; a different one starts a fresh list.
+    /// The hub `sync` and `noteSync` came from; a different one starts a fresh list.
     private var syncedHub: URL?
     private var cacheLoaded = false
+    /// Incremented whenever the hub address changes; every async continuation
+    /// checks this before mutating state.
+    private var hubGeneration = 0
     private var refreshing: Task<Void, Never>?
     /// What the hub listed, once a list has been fetched from it since
     /// launch (or since the address changed). Old iCloud folders are judged
@@ -125,11 +157,498 @@ final class Library {
     /// and this one, and nothing here can prove it didn't. Offline, the
     /// older copy still shows.
     private func take(_ session: HubSession, hub: URL) async {
+        let startedGeneration = hubGeneration
         // The list may have moved to another hub while the save was out.
         guard hub == syncedHub, HubSettings.baseURL == hub, sync.update(session) else { return }
         let state = sync
         await Task.detached { HubCache.save(state, hub: hub) }.value
+        guard hubGeneration == startedGeneration, HubSettings.baseURL == hub else { return }
         publish()
+    }
+
+    // MARK: - Cache initialization
+
+    /// Single-path cache initialization for `hub`: loads session sync state,
+    /// note sync state, transcript texts, and the hub-scoped pending notes
+    /// store together so mutations and refreshes never race on partial state.
+    private func ensureCacheLoaded(for hub: URL?) {
+        let hubChanged = !cacheLoaded || syncedHub != hub
+        if !pendingStoreLoaded {
+            pendingStore = HubCache.loadPendingStore()
+            pendingStoreLoaded = true
+        }
+        if let hub, !pendingStore.unconfigured.isEmpty {
+            let key = hub.absoluteString
+            var bucket = pendingStore.byHub[key] ?? [:]
+            for (id, mutation) in pendingStore.unconfigured {
+                if let existing = bucket[id], existing.updated >= mutation.updated { continue }
+                bucket[id] = mutation
+            }
+            pendingStore.byHub[key] = bucket
+            pendingStore.unconfigured = [:]
+            try? HubCache.savePendingStore(pendingStore)
+        }
+        guard hubChanged else { return }
+        sync = HubCache.loadState(hub: hub)
+        noteSync = HubCache.loadNoteState(hub: hub)
+        texts = HubCache.loadTexts()
+        syncedHub = hub
+        cacheLoaded = true
+        attemptedCreateIDs.removeAll()
+    }
+
+    private func pendingBucket(for hub: URL?) -> [String: PendingNoteMutation] {
+        if let key = hub?.absoluteString {
+            return pendingStore.byHub[key] ?? [:]
+        }
+        return pendingStore.unconfigured
+    }
+
+    private func setPendingBucket(_ bucket: [String: PendingNoteMutation], for hub: URL?) {
+        if let key = hub?.absoluteString {
+            if bucket.isEmpty {
+                pendingStore.byHub.removeValue(forKey: key)
+            } else {
+                pendingStore.byHub[key] = bucket
+            }
+        } else {
+            pendingStore.unconfigured = bucket
+        }
+    }
+
+    private func mutatePendingNotes(
+        for hub: URL?, _ mutate: (inout [String: PendingNoteMutation]) -> Void
+    ) throws {
+        let previousStore = pendingStore
+        var bucket = pendingBucket(for: hub)
+        mutate(&bucket)
+        setPendingBucket(bucket, for: hub)
+        do {
+            try HubCache.savePendingStore(pendingStore)
+        } catch {
+            pendingStore = previousStore
+            throw NoteSaveError.storageFailed(error)
+        }
+    }
+
+    // MARK: - Manual notes
+
+    private var thisHubDevice: HubDevice { HubSettings.device }
+
+    /// Creates or updates a manual note locally, persists it durably on disk,
+    /// and syncs it to the hub in the background. Throws if the note is empty,
+    /// has an invalid title, targets a deleted-conflict note, or cannot be
+    /// saved locally.
+    @discardableResult
+    func saveNote(id: String? = nil, title: String, body: String) throws -> String {
+        guard !NoteTitle.isEmpty(title: title, body: body) else { throw NoteSaveError.emptyNote }
+        guard NoteTitle.titleProblem(title) == nil else { throw NoteSaveError.invalidTitle }
+        let hub = HubSettings.baseURL
+        ensureCacheLoaded(for: hub)
+
+        let trimmedTitle = NoteTitle.trimmedTitle(title)
+        let noteID = id ?? UUID().uuidString
+        let now = Date()
+
+        let bucket = pendingBucket(for: hub)
+        let existingPending = bucket[noteID]
+        let existingSynced = noteSync.notes[noteID]
+
+        if case .upsert(_, _, _, _, _, _, _, _, true) = existingPending {
+            throw NoteSaveError.conflict
+        }
+
+        let isNew: Bool
+        if id == nil {
+            isNew = true
+        } else if existingSynced != nil {
+            isNew = false
+        } else if case .upsert(_, _, _, _, _, _, let pendingIsNew, _, _) = existingPending {
+            isNew = pendingIsNew
+        } else {
+            isNew = false
+        }
+
+        let created: Date
+        if case .upsert(_, _, _, let pendingCreated, _, _, _, _, _) = existingPending {
+            created = pendingCreated
+        } else if let syncedCreated = existingSynced?.createdAt {
+            created = syncedCreated
+        } else {
+            created = now
+        }
+
+        let device: HubDevice
+        if let syncedDevice = existingSynced?.device {
+            device = syncedDevice
+        } else if case .upsert(_, _, _, _, _, let pendingDevice, _, _, _) = existingPending {
+            device = pendingDevice
+        } else {
+            device = thisHubDevice
+        }
+
+        try mutatePendingNotes(for: hub) { current in
+            current[noteID] = .upsert(
+                id: noteID, title: trimmedTitle, body: body, created: created, updated: now,
+                device: device, isNew: isNew, failure: nil, deletedConflict: false)
+        }
+        publish()
+        Task { await syncNotes() }
+        return noteID
+    }
+
+    /// Deletes a manual note optimistically, persists the change durably, and
+    /// syncs the deletion to the hub when the note may exist on the hub.
+    func deleteNote(id: String) throws {
+        let hub = HubSettings.baseURL
+        ensureCacheLoaded(for: hub)
+        let bucket = pendingBucket(for: hub)
+
+        let removeLocallyOnly: Bool
+        if case .upsert(_, _, _, _, _, _, _, _, true) = bucket[id] {
+            removeLocallyOnly = true
+        } else if !noteSync.notes.keys.contains(id) && !attemptedCreateIDs.contains(id) {
+            if case .upsert(_, _, _, _, _, _, false, _, _) = bucket[id] {
+                removeLocallyOnly = false
+            } else {
+                removeLocallyOnly = true
+            }
+        } else {
+            removeLocallyOnly = false
+        }
+
+        try mutatePendingNotes(for: hub) { current in
+            if removeLocallyOnly {
+                current.removeValue(forKey: id)
+            } else {
+                current[id] = .delete(id: id, updated: Date())
+            }
+        }
+        publish()
+        if !removeLocallyOnly {
+            Task { await syncNotes() }
+        }
+    }
+
+    /// Resolves a deleted-on-another-device conflict by creating a brand-new
+    /// note with the preserved (or edited) content and removing the old
+    /// conflicted entry.
+    @discardableResult
+    func resolveConflictAsNewNote(id: String, title: String? = nil, body: String? = nil) throws -> String {
+        let hub = HubSettings.baseURL
+        ensureCacheLoaded(for: hub)
+        let bucket = pendingBucket(for: hub)
+        guard case .upsert(_, let pendingTitle, let pendingBody, _, _, _, _, _, true) = bucket[id] else {
+            throw NoteSaveError.conflict
+        }
+        if let rawTitle = title, NoteTitle.titleProblem(rawTitle) != nil {
+            throw NoteSaveError.invalidTitle
+        }
+        let finalTitle = title.map(NoteTitle.trimmedTitle) ?? pendingTitle
+        let finalBody = body ?? pendingBody
+        guard !NoteTitle.isEmpty(title: finalTitle ?? "", body: finalBody) else {
+            throw NoteSaveError.emptyNote
+        }
+
+        let newID = UUID().uuidString
+        let now = Date()
+        try mutatePendingNotes(for: hub) { current in
+            current.removeValue(forKey: id)
+            current[newID] = .upsert(
+                id: newID, title: finalTitle, body: finalBody, created: now, updated: now,
+                device: thisHubDevice, isNew: true, failure: nil, deletedConflict: false)
+        }
+        attemptedCreateIDs.remove(id)
+        publish()
+        Task { await syncNotes() }
+        return newID
+    }
+
+    /// Discards a conflicted pending note entry without creating a replacement.
+    func discardConflict(id: String) throws {
+        let hub = HubSettings.baseURL
+        ensureCacheLoaded(for: hub)
+        try mutatePendingNotes(for: hub) { current in
+            current.removeValue(forKey: id)
+        }
+        attemptedCreateIDs.remove(id)
+        publish()
+    }
+
+    /// Serializes note sync passes so concurrent edits and refreshes never race.
+    func syncNotes() async {
+        if let current = noteSyncTask {
+            noteSyncNeedsAnotherPass = true
+            await current.value
+            return
+        }
+        let task = Task {
+            repeat {
+                noteSyncNeedsAnotherPass = false
+                await performNoteSync()
+            } while noteSyncNeedsAnotherPass
+        }
+        noteSyncTask = task
+        await task.value
+        noteSyncTask = nil
+    }
+
+    private func setPendingFailure(id: String, snapshotUpdated: Date, hub: URL, message: String) {
+        var bucket = pendingBucket(for: hub)
+        guard
+            case .upsert(
+                let noteID, let title, let body, let created, let updated, let device,
+                let isNew, _, let deletedConflict) = bucket[id],
+            updated == snapshotUpdated
+        else { return }
+        bucket[id] = .upsert(
+            id: noteID, title: title, body: body, created: created, updated: updated,
+            device: device, isNew: isNew, failure: message, deletedConflict: deletedConflict)
+        setPendingBucket(bucket, for: hub)
+    }
+
+    private func markPendingDeletedConflict(id: String, hub: URL, message: String = "Deleted on another device.") -> Bool {
+        var bucket = pendingBucket(for: hub)
+        guard
+            case .upsert(
+                let noteID, let title, let body, let created, let updated, let device,
+                let isNew, _, let alreadyConflicted) = bucket[id],
+            !alreadyConflicted
+        else { return false }
+        bucket[id] = .upsert(
+            id: noteID, title: title, body: body, created: created, updated: updated,
+            device: device, isNew: isNew, failure: message, deletedConflict: true)
+        setPendingBucket(bucket, for: hub)
+        return true
+    }
+
+    private func performNoteSync() async {
+        let startedGeneration = hubGeneration
+        guard let hub = HubSettings.baseURL else { return }
+        ensureCacheLoaded(for: hub)
+
+        let api = HubAPI(base: hub)
+
+        // Step A: pull remote changes first so catalog rebuilds and remote
+        // tombstones are known before flushing updates to existing notes.
+        var didFullFetch = false
+        var tombstonedIDs: Set<String> = []
+        do {
+            var state = noteSync
+            var more = true
+            while more {
+                let after = state.revision
+                if after == 0 { didFullFetch = true }
+                let page = try await HubClient.notes(api, after: after)
+                guard hubGeneration == startedGeneration, HubSettings.baseURL == hub else { return }
+                for note in page.notes where note.deleted {
+                    tombstonedIDs.insert(note.id)
+                }
+                more = state.apply(page, after: after)
+            }
+            guard hubGeneration == startedGeneration, HubSettings.baseURL == hub else { return }
+            notesUnsupported = false
+
+            let fetched = state
+            if fetched != noteSync {
+                noteSync = fetched
+                await Task.detached { HubCache.save(fetched, hub: hub) }.value
+                guard hubGeneration == startedGeneration, HubSettings.baseURL == hub else { return }
+            }
+
+            // Detect deleted-on-another-device conflicts for pending edits to
+            // existing hub notes (isNew == false) before flushing.
+            var conflictDetected = false
+            let currentBucket = pendingBucket(for: hub)
+            for (id, mutation) in currentBucket {
+                guard case .upsert(_, _, _, _, _, _, false, _, false) = mutation else { continue }
+                let goneAfterFullFetch = didFullFetch && noteSync.notes[id] == nil
+                let tombstoned = tombstonedIDs.contains(id)
+                    || (noteSync.deletedRevisions[id] != nil && noteSync.notes[id] == nil)
+                if goneAfterFullFetch || tombstoned {
+                    if markPendingDeletedConflict(id: id, hub: hub) {
+                        conflictDetected = true
+                    }
+                }
+            }
+            if conflictDetected {
+                try? HubCache.savePendingStore(pendingStore)
+            }
+            publish()
+        } catch HubClient.Failure.unsupported {
+            guard hubGeneration == startedGeneration, HubSettings.baseURL == hub else { return }
+            notesUnsupported = true
+            publish()
+            return
+        } catch {
+            // Transient error: keep local and cached notes without failing hubState
+            // or flushing against an unverified catalog.
+            return
+        }
+
+        // Step B: flush eligible pending mutations one at a time, re-reading
+        // the live pending bucket before every dispatch.
+        var processedInPass: Set<String> = []
+        var noteSyncDirty = false
+
+        flushLoop: while true {
+            guard hubGeneration == startedGeneration, HubSettings.baseURL == hub else { return }
+            let liveBucket = pendingBucket(for: hub)
+            let nextMutation = liveBucket.values
+                .filter { mutation in
+                    guard !processedInPass.contains(mutation.id) else { return false }
+                    switch mutation {
+                    case .upsert(_, _, _, _, _, _, _, let failure, let deletedConflict):
+                        return failure == nil && !deletedConflict
+                    case .delete:
+                        return true
+                    }
+                }
+                .min { a, b in
+                    if a.updated != b.updated { return a.updated < b.updated }
+                    return a.id < b.id
+                }
+
+            guard let mutation = nextMutation else { break }
+
+            switch mutation {
+            case .upsert(let id, let title, let body, let created, let snapshotUpdated, let device, let isNew, _, _):
+                let upsert = HubNoteUpsert(
+                    title: title,
+                    body: body,
+                    created: HubTime.format(created),
+                    device: device)
+                inFlightNoteIDs.insert(id)
+                if isNew { attemptedCreateIDs.insert(id) }
+                let response: HubResponse.NoteSave
+                do {
+                    response = try await HubClient.putNote(api, id: id, upsert: upsert)
+                } catch {
+                    inFlightNoteIDs.remove(id)
+                    processedInPass.insert(id)
+                    continue
+                }
+                inFlightNoteIDs.remove(id)
+                guard hubGeneration == startedGeneration, HubSettings.baseURL == hub else { return }
+
+                var pendingChanged = false
+                switch response {
+                case .saved(let saved):
+                    notesUnsupported = false
+                    attemptedCreateIDs.remove(id)
+                    if noteSync.update(saved) { noteSyncDirty = true }
+                    var current = pendingBucket(for: hub)
+                    if current[id]?.updated == snapshotUpdated {
+                        current.removeValue(forKey: id)
+                        setPendingBucket(current, for: hub)
+                        pendingChanged = true
+                    } else if case .upsert(
+                        let noteID, let t, let b, let c, let u, let d, true, let f, let dc) = current[id]
+                    {
+                        // User edited again while create PUT was in flight; the
+                        // note now exists on the hub.
+                        current[id] = .upsert(
+                            id: noteID, title: t, body: b, created: c, updated: u, device: d,
+                            isNew: false, failure: f, deletedConflict: dc)
+                        setPendingBucket(current, for: hub)
+                        pendingChanged = true
+                    }
+                case .alreadyDeleted:
+                    notesUnsupported = false
+                    attemptedCreateIDs.remove(id)
+                    let knownRevision = max(noteSync.notes[id]?.revision ?? 0, noteSync.deletedRevisions[id] ?? 0)
+                    noteSync.notes.removeValue(forKey: id)
+                    noteSync.deletedRevisions[id] = knownRevision
+                    noteSyncDirty = true
+                    if markPendingDeletedConflict(id: id, hub: hub) {
+                        pendingChanged = true
+                    }
+                case .badTitle:
+                    notesUnsupported = false
+                    setPendingFailure(
+                        id: id, snapshotUpdated: snapshotUpdated, hub: hub,
+                        message: "Title can have up to \(NoteTitle.maxTitleLength) characters and no line breaks.")
+                    pendingChanged = true
+                case .emptyNote:
+                    notesUnsupported = false
+                    setPendingFailure(
+                        id: id, snapshotUpdated: snapshotUpdated, hub: hub,
+                        message: "Write a title or body to save this note.")
+                    pendingChanged = true
+                case .rejected(let message):
+                    notesUnsupported = false
+                    setPendingFailure(id: id, snapshotUpdated: snapshotUpdated, hub: hub, message: message)
+                    pendingChanged = true
+                case .unsupported:
+                    notesUnsupported = true
+                    publish()
+                    break flushLoop
+                case .failed:
+                    processedInPass.insert(id)
+                }
+
+                if pendingChanged {
+                    try? HubCache.savePendingStore(pendingStore)
+                    publish()
+                }
+
+            case .delete(let id, let snapshotUpdated):
+                inFlightNoteIDs.insert(id)
+                let response: HubResponse.NoteDelete
+                do {
+                    response = try await HubClient.deleteNote(api, id: id)
+                } catch {
+                    inFlightNoteIDs.remove(id)
+                    processedInPass.insert(id)
+                    continue
+                }
+                inFlightNoteIDs.remove(id)
+                guard hubGeneration == startedGeneration, HubSettings.baseURL == hub else { return }
+
+                var pendingChanged = false
+                switch response {
+                case .deleted(let tombstone):
+                    notesUnsupported = false
+                    attemptedCreateIDs.remove(id)
+                    if noteSync.update(tombstone) { noteSyncDirty = true }
+                    var current = pendingBucket(for: hub)
+                    if current[id]?.updated == snapshotUpdated {
+                        current.removeValue(forKey: id)
+                        setPendingBucket(current, for: hub)
+                        pendingChanged = true
+                    }
+                case .notFound:
+                    notesUnsupported = false
+                    attemptedCreateIDs.remove(id)
+                    if noteSync.notes.removeValue(forKey: id) != nil { noteSyncDirty = true }
+                    var current = pendingBucket(for: hub)
+                    if current[id]?.updated == snapshotUpdated {
+                        current.removeValue(forKey: id)
+                        setPendingBucket(current, for: hub)
+                        pendingChanged = true
+                    }
+                case .unsupported:
+                    notesUnsupported = true
+                    publish()
+                    break flushLoop
+                case .failed:
+                    processedInPass.insert(id)
+                }
+
+                if pendingChanged {
+                    try? HubCache.savePendingStore(pendingStore)
+                    publish()
+                }
+            }
+        }
+
+        guard hubGeneration == startedGeneration, HubSettings.baseURL == hub else { return }
+        if noteSyncDirty {
+            let savedState = noteSync
+            await Task.detached { HubCache.save(savedState, hub: hub) }.value
+            guard hubGeneration == startedGeneration, HubSettings.baseURL == hub else { return }
+            publish()
+        }
     }
 
     // MARK: - Refreshing
@@ -159,9 +678,20 @@ final class Library {
 
     /// The address was changed in Settings: start over with the new hub.
     func hubAddressChanged() {
-        hubState = HubSettings.baseURL == nil ? .notSet : .unknown
+        hubGeneration += 1
+        let hub = HubSettings.baseURL
+        hubState = hub == nil ? .notSet : .unknown
+        notesUnsupported = false
         catalog = nil
         resetMissingRounds = true
+        inFlightNoteIDs.removeAll()
+        attemptedCreateIDs.removeAll()
+        cacheLoaded = false
+        syncedHub = nil
+        sync = HubSyncState()
+        noteSync = HubNoteSyncState()
+        ensureCacheLoaded(for: hub)
+        publish()
         Task { await sendFinished() }
     }
 
@@ -195,15 +725,11 @@ final class Library {
     }
 
     private func performRefresh() async {
+        let startedGeneration = hubGeneration
         let hub = HubSettings.baseURL
-        if !cacheLoaded || hub != syncedHub {
-            let (state, cachedTexts) = await Task.detached { (HubCache.loadState(hub: hub), HubCache.loadTexts()) }.value
-            sync = state
-            texts = cachedTexts
-            syncedHub = hub
-            cacheLoaded = true
-        }
+        ensureCacheLoaded(for: hub)
         local = await Task.detached { Self.scanLocal() }.value
+        guard hubGeneration == startedGeneration, HubSettings.baseURL == hub else { return }
         publish()
 
         guard let hub else {
@@ -218,12 +744,13 @@ final class Library {
             while more {
                 let after = state.revision
                 more = state.apply(try await HubClient.sessions(api, after: after), after: after)
+                guard hubGeneration == startedGeneration, HubSettings.baseURL == hub else { return }
                 // A new catalog makes what the hub listed before meaningless
                 // to the old-folder decisions until the refetch completes.
                 if state.catalog != sync.catalog { catalog = nil }
             }
             // The address may have changed while the pages loaded.
-            guard HubSettings.baseURL == hub else { return }
+            guard hubGeneration == startedGeneration, HubSettings.baseURL == hub else { return }
             // Names saved while the pages loaded gave a session a newer
             // revision than a page may have had.
             if state.catalog == sync.catalog {
@@ -233,17 +760,19 @@ final class Library {
             if fetched != sync {
                 sync = fetched
                 await Task.detached { HubCache.save(fetched, hub: hub) }.value
+                guard hubGeneration == startedGeneration, HubSettings.baseURL == hub else { return }
             }
             catalog = HubCatalog(fetched.sessions.values)
             hubState = .reachable
         } catch {
-            guard HubSettings.baseURL == hub else { return }
+            guard hubGeneration == startedGeneration, HubSettings.baseURL == hub else { return }
             hubState = .unreachable
         }
         loaded = true
         publish()
 
         guard hubState == .reachable else { return }
+        Task { await syncNotes() }
         // The hub is back: anything that stalled while it was away goes now,
         // and old iCloud folders the hub doesn't have start their upload.
         let catalog = catalog
@@ -252,9 +781,10 @@ final class Library {
                 name: $0.name, delivery: $0.delivery, legacySent: $0.legacySent, catalog: catalog)
         }) {
             let folders = await Task.detached { Self.localFolders() }.value
+            guard hubGeneration == startedGeneration, HubSettings.baseURL == hub else { return }
             await HubSender.shared.reconcile(folders: folders, catalog: catalog, resetMissingRounds: false)
         }
-        Task { await prefetchTranscripts(api: api) }
+        Task { await prefetchTranscripts(api: api, hub: hub, generation: startedGeneration) }
     }
 
     /// A delivery step finished in the background session.
@@ -269,11 +799,14 @@ final class Library {
         recordings = RecordingSummary.merge(
             local: local, hub: Array(sync.sessions.values), transcripts: texts.mapValues(\.text),
             thisDevice: HubSettings.deviceID)
+        notes = NoteSummary.merge(
+            hub: Array(noteSync.notes.values), pending: pendingBucket(for: syncedHub),
+            thisDevice: HubSettings.deviceID)
     }
 
     /// Search covers transcript text, so fetch the transcripts not cached
     /// yet (or changed since), a few at a time.
-    private func prefetchTranscripts(api: HubAPI) async {
+    private func prefetchTranscripts(api: HubAPI, hub: URL, generation: Int) async {
         guard !prefetching else { return }
         prefetching = true
         defer { prefetching = false }
@@ -296,6 +829,10 @@ final class Library {
             for _ in 0..<Self.prefetchWidth { fetchNext() }
             var fetched = 0
             for await result in group {
+                guard hubGeneration == generation, HubSettings.baseURL == hub else {
+                    group.cancelAll()
+                    return
+                }
                 if let (id, text) = result {
                     texts[id] = text
                     fetched += 1
@@ -304,6 +841,7 @@ final class Library {
                 fetchNext()
             }
         }
+        guard hubGeneration == generation, HubSettings.baseURL == hub else { return }
         publish()
     }
 

@@ -91,6 +91,53 @@ enum HubServer {
         router.get("v1/people") { _, _ in
             await respond { try json(People(people: try hub.catalog.people())) }
         }
+        router.get("v1/notes") { request, _ in
+            await respond {
+                let query = request.uri.queryParameters
+                guard let after = Int64(query.get("after") ?? "0"), let limit = Int(query.get("limit") ?? "500"),
+                    after >= 0, limit > 0
+                else { throw HubError.badRequest("after and limit must be whole numbers") }
+                let page = try hub.catalog.notesPage(after: after, limit: min(limit, 500))
+                return try json(HubNoteList(notes: page.notes, revision: page.revision, catalog: hub.catalog.id))
+            }
+        }
+        router.get("v1/notes/:id") { _, context in
+            await respond { try json(try await hub.liveNote(id: context.parameters.get("id") ?? "")) }
+        }
+        router.get("v1/notes/:id/note.md") { _, context in
+            await respond {
+                let note = try await hub.liveNote(id: context.parameters.get("id") ?? "")
+                guard let data = try? NoteStore.readBodyData(in: hub.noteFolder(of: note)) else {
+                    throw HubError.noteNotFound
+                }
+                return Response(
+                    status: .ok, headers: [.contentType: "text/markdown; charset=utf-8"],
+                    body: .init(byteBuffer: ByteBuffer(bytes: data)))
+            }
+        }
+        router.put("v1/notes/:id") { request, context in
+            await respond {
+                let id = context.parameters.get("id") ?? ""
+                var request = request
+                let body: ByteBuffer
+                do {
+                    body = try await request.collectBody(upTo: 2 * 1024 * 1024)
+                } catch {
+                    throw HubError.badRequest("request body too large or unreadable")
+                }
+                guard let payload = try? JSONDecoder().decode(UpsertNoteRequest.self, from: Data(body.readableBytesView))
+                else { throw HubError.badRequest("the body is not a valid note object") }
+                switch try await hub.upsertNote(
+                    id: id, title: payload.title, body: payload.body, created: payload.created, device: payload.device)
+                {
+                case .created(let note): return try json(note, status: .created)
+                case .updated(let note): return try json(note)
+                }
+            }
+        }
+        router.delete("v1/notes/:id") { _, context in
+            await respond { try json(try await hub.deleteNote(id: context.parameters.get("id") ?? "")) }
+        }
         return router
     }
 
@@ -113,6 +160,13 @@ enum HubServer {
 
     struct People: Encodable {
         var people: [HubCatalog.Person]
+    }
+
+    struct UpsertNoteRequest: Decodable {
+        var title: String?
+        var body: String
+        var created: String?
+        var device: HubDevice?
     }
 
     static func session(_ context: BasicRequestContext, _ hub: HubService) throws -> HubSession {

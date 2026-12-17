@@ -19,18 +19,21 @@ enum HubSetup {
         let pruned = await hub.pruneStaging()
         if !pruned.isEmpty { log("hub: removed \(pruned.count) upload(s) never committed in 7 days") }
         let count = await hub.reconcile()
+        let notes = (try? await hub.allLiveNotes().count) ?? 0
         await transcription.setEventHandler { await hub.handle($0) }
         await transcription.setNotificationFilter { !hub.isUploaded($0) }
         await transcription.resumePending(root: root)
-        Task { await serve(hub, port: port, sessions: count) }
+        Task { await serve(hub, port: port, sessions: count, notes: notes) }
         return hub
     }
 
     /// Runs until the process exits. A failure to listen (most often the port
     /// in use) is reported once; the rest of quill keeps running.
-    private static func serve(_ hub: HubService, port: Int, sessions: Int) async {
+    private static func serve(_ hub: HubService, port: Int, sessions: Int, notes: Int) async {
         let app = HubServer.application(hub: hub, port: port) { bound in
-            log("hub listening on http://127.0.0.1:\(bound) · \(sessions) session(s) · catalog \(hub.catalog.path.path)")
+            log(
+                "hub listening on http://127.0.0.1:\(bound) · \(sessions) session(s) · \(notes) note(s) · catalog \(hub.catalog.path.path)"
+            )
         }
         do {
             try await app.run()

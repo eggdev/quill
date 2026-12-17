@@ -7,6 +7,7 @@ import QuillKit
 enum HubClient {
     enum Failure: Error {
         case status(Int)
+        case unsupported
     }
 
     enum Check: Equatable {
@@ -49,6 +50,33 @@ enum HubClient {
         let (data, response) = try await session.data(for: api.setSpeakers(id: id, names: names))
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         return HubResponse.speakerNames(status: status, body: data, sessionID: id)
+    }
+
+    static func notes(_ api: HubAPI, after revision: Int) async throws -> HubNoteList {
+        let (data, response) = try await session.data(for: api.notes(after: revision))
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        if status == 404 {
+            let error = try? JSONDecoder().decode(HubErrorBody.self, from: data)
+            if error?.error != "not_found" {
+                throw Failure.unsupported
+            }
+        }
+        guard status == 200 else { throw Failure.status(status) }
+        return try JSONDecoder().decode(HubNoteList.self, from: data)
+    }
+
+    /// Throws only when the hub can't be reached; every answer is a result.
+    static func putNote(_ api: HubAPI, id: String, upsert: HubNoteUpsert) async throws -> HubResponse.NoteSave {
+        let (data, response) = try await session.data(for: api.putNote(id: id, upsert: upsert))
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        return HubResponse.noteSave(status: status, body: data, noteID: id)
+    }
+
+    /// Throws only when the hub can't be reached; every answer is a result.
+    static func deleteNote(_ api: HubAPI, id: String) async throws -> HubResponse.NoteDelete {
+        let (data, response) = try await session.data(for: api.deleteNote(id: id))
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        return HubResponse.noteDelete(status: status, body: data, noteID: id)
     }
 
     static func check(_ api: HubAPI) async -> Check {

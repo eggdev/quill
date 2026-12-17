@@ -27,6 +27,8 @@ final class MenuBarController {
     var onToggle: (() -> Void)?
     var onModeChange: ((AutoRecordMode) -> Void)?
     var onOpenFolder: (() -> Void)?
+    var onNewNote: (() -> Void)?
+    var onOpenNotes: (() -> Void)?
     var onQuit: (() -> Void)?
 
     init() {
@@ -70,6 +72,20 @@ final class MenuBarController {
         )
         menu.addItem(openFolder)
 
+        let newNote = NSMenuItem(
+            title: "New note…",
+            action: #selector(newNoteClicked),
+            keyEquivalent: "n"
+        )
+        menu.addItem(newNote)
+
+        let openNotes = NSMenuItem(
+            title: "Notes…",
+            action: #selector(openNotesClicked),
+            keyEquivalent: ""
+        )
+        menu.addItem(openNotes)
+
         let meetings = NSMenuItem(title: "Calendar meetings", action: nil, keyEquivalent: "")
         let meetingsMenu = NSMenu()
         meetingsMenu.autoenablesItems = false
@@ -95,7 +111,7 @@ final class MenuBarController {
         )
         menu.addItem(quit)
 
-        for item in [toggleItem, openFolder, quit] {
+        for item in [toggleItem, openFolder, newNote, openNotes, quit] {
             item.target = self
         }
 
@@ -185,5 +201,7 @@ final class MenuBarController {
 
     @objc private func toggleClicked() { onToggle?() }
     @objc private func openFolderClicked() { onOpenFolder?() }
+    @objc private func newNoteClicked() { onNewNote?() }
+    @objc private func openNotesClicked() { onOpenNotes?() }
     @objc private func quitClicked() { onQuit?() }
 }

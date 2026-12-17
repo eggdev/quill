@@ -30,6 +30,11 @@ actor HubService {
 
     nonisolated func folder(of session: HubSession) -> URL { root.appendingPathComponent(session.name, isDirectory: true) }
 
+    /// Where manual notes live: `<root>/notes/<folder>/` (ADR-006).
+    nonisolated var notesRoot: URL { NoteStore.notesRoot(in: root) }
+
+    nonisolated func noteFolder(of note: HubNote) -> URL { notesRoot.appendingPathComponent(note.name, isDirectory: true) }
+
     /// A client's upload: the hub does not notify about it, the client does.
     nonisolated func isUploaded(_ dir: URL) -> Bool {
         guard let sidecar = HubSidecar.read(in: dir) else { return false }
@@ -54,6 +59,90 @@ actor HubService {
             } catch {
                 FileHandle.standardError.write(Data("hub: couldn't index \(dir.lastPathComponent): \(error)\n".utf8))
             }
+        }
+        reconcileNotes()
+        return count
+    }
+
+    /// Index every note folder under `<root>/notes/` and tombstone any live
+    /// catalog note whose folder disappeared from disk. If `notesRoot` exists
+    /// but cannot be enumerated (or is a symlink), leaves existing catalog
+    /// rows untouched. If an individual folder fails validation/read/save,
+    /// preserves any previously cataloged live note with that folder name.
+    @discardableResult
+    func reconcileNotes() -> Int {
+        let fm = FileManager.default
+        if !NoteStore.entryExists(at: notesRoot) {
+            do {
+                try catalog.reconcileRemovedNotes(keeping: [])
+            } catch {
+                FileHandle.standardError.write(Data("hub: couldn't reconcile removed notes: \(error)\n".utf8))
+            }
+            return 0
+        }
+        if NoteStore.isSymbolicLink(notesRoot) {
+            FileHandle.standardError.write(Data("hub: notes root is a symbolic link; skipping reconcile\n".utf8))
+            return 0
+        }
+        let entries: [URL]
+        do {
+            entries = try fm.contentsOfDirectory(
+                at: notesRoot, includingPropertiesForKeys: [.isSymbolicLinkKey, .isDirectoryKey],
+                options: [.skipsHiddenFiles])
+        } catch {
+            FileHandle.standardError.write(Data("hub: couldn't enumerate notes directory: \(error)\n".utf8))
+            return 0
+        }
+
+        var keepIDs = Set<String>()
+        var count = 0
+        for dir in entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+            let folderName = dir.lastPathComponent
+            do {
+                let values = try NoteStore.probeValues(at: dir, keys: [.isSymbolicLinkKey, .isDirectoryKey])
+                if values.isSymbolicLink == true {
+                    throw NoteStoreError.symlinkNotAllowed(folderName)
+                }
+                guard values.isDirectory == true else { continue }
+
+                guard let loaded = try NoteStore.read(in: dir, defaultDevice: device, createMissingMetadata: true) else {
+                    continue
+                }
+                var metadata = loaded.metadata
+                let hash = NoteFile.contentHash(title: metadata.title, body: loaded.body)
+
+                if let existing = try catalog.liveNoteEntry(id: metadata.id), existing.contentHash != hash {
+                    let metaUpdated = NoteFile.parseISO8601(metadata.updated)
+                    let candidate: Date?
+                    if let bodyMod = loaded.bodyModified {
+                        candidate = (metaUpdated == nil || bodyMod > metaUpdated!) ? bodyMod : nil
+                    } else {
+                        candidate = Date()
+                    }
+                    if let candidate {
+                        let newUpdated = NoteFile.formatISO8601(candidate)
+                        if newUpdated != metadata.updated {
+                            metadata.updated = newUpdated
+                            try NoteStore.writeMetadata(metadata, to: dir)
+                        }
+                    }
+                }
+
+                let note = NoteStore.hubNote(folderName: folderName, metadata: metadata, body: loaded.body)
+                let saved = try catalog.saveNote(HubCatalog.NoteEntry(note: note, contentHash: hash))
+                keepIDs.insert(saved.id)
+                count += 1
+            } catch {
+                FileHandle.standardError.write(Data("hub: couldn't index note \(folderName): \(error)\n".utf8))
+                if let existing = try? catalog.liveNote(named: folderName) {
+                    keepIDs.insert(existing.id)
+                }
+            }
+        }
+        do {
+            try catalog.reconcileRemovedNotes(keeping: keepIDs)
+        } catch {
+            FileHandle.standardError.write(Data("hub: couldn't reconcile removed notes: \(error)\n".utf8))
         }
         return count
     }
@@ -301,5 +390,113 @@ actor HubService {
     private func ensureIndexed(_ dir: URL) throws {
         guard try catalog.entry(named: dir.lastPathComponent) == nil else { return }
         try index(dir)
+    }
+
+    // MARK: - Notes
+
+    enum NoteUpsertResult: Equatable, Sendable {
+        case created(HubNote)
+        case updated(HubNote)
+    }
+
+    /// `PUT /v1/notes/{id}`: create or update a manual note. Folders on disk
+    /// change first, then the catalog row.
+    func upsertNote(
+        id rawID: String, title rawTitle: String?, body: String, created rawCreated: String?, device requestedDevice: HubDevice?
+    ) throws -> NoteUpsertResult {
+        guard let id = HubNames.sessionID(rawID) else { throw HubError.badRequest("id is not a UUID") }
+        let title = try NoteFile.cleanTitle(rawTitle)
+        try NoteFile.validateNonEmpty(title: title, body: body)
+        let parsedCreated: Date?
+        if let rawCreated {
+            guard let date = NoteFile.parseISO8601(rawCreated) else {
+                throw HubError.badRequest("created is not valid ISO 8601")
+            }
+            parsedCreated = date
+        } else {
+            parsedCreated = nil
+        }
+
+        if let existing = try catalog.note(id: id) {
+            if existing.deleted { throw HubError.alreadyDeleted }
+            if existing.title == title && existing.body == body {
+                return .updated(existing)
+            }
+            let dir = noteFolder(of: existing)
+            if NoteStore.entryExists(at: dir), !NoteStore.verifyOwnership(of: dir, expectedID: id) {
+                throw HubError.internal("note folder \(existing.name) on disk does not match note \(id)")
+            }
+            let updatedStr = NoteFile.formatISO8601(Date())
+            let meta = NoteFile(id: id, title: title, created: existing.created, updated: updatedStr, device: existing.device)
+            do {
+                try NoteStore.write(metadata: meta, body: body, to: dir)
+            } catch {
+                throw HubError.internal("couldn't store the note: \(error)")
+            }
+            let updated = NoteStore.hubNote(folderName: existing.name, metadata: meta, body: body)
+            let saved = try catalog.saveNote(
+                HubCatalog.NoteEntry(note: updated, contentHash: NoteFile.contentHash(title: title, body: body)))
+            return .updated(saved)
+        }
+
+        guard let noteDevice = requestedDevice else {
+            throw HubError.badRequest("device is required when creating a note")
+        }
+        let now = Date()
+        let createdDate = parsedCreated ?? now
+        let createdStr = NoteFile.formatISO8601(createdDate)
+        let updatedStr = NoteFile.formatISO8601(now)
+        let meta = NoteFile(id: id, title: title, created: createdStr, updated: updatedStr, device: noteDevice)
+        do {
+            let dir = try NoteStore.create(
+                in: notesRoot, metadata: meta, body: body, created: createdDate, taken: try catalog.liveNoteNames())
+            let created = NoteStore.hubNote(folderName: dir.lastPathComponent, metadata: meta, body: body)
+            let saved = try catalog.saveNote(
+                HubCatalog.NoteEntry(note: created, contentHash: NoteFile.contentHash(title: title, body: body)))
+            return .created(saved)
+        } catch let error as HubError {
+            throw error
+        } catch {
+            throw HubError.internal("couldn't store the note: \(error)")
+        }
+    }
+
+    /// `DELETE /v1/notes/{id}`: remove the note's folder (after verifying it
+    /// is not a symlink and belongs to `id`) and record a tombstone.
+    func deleteNote(id rawID: String) throws -> HubNote {
+        guard let id = HubNames.sessionID(rawID), let existing = try catalog.note(id: id) else {
+            throw HubError.noteNotFound
+        }
+        if existing.deleted { return existing }
+        let dir = noteFolder(of: existing)
+        if NoteStore.entryExists(at: dir) {
+            if NoteStore.verifyOwnership(of: dir, expectedID: id) {
+                do {
+                    try FileManager.default.removeItem(at: dir)
+                } catch {
+                    throw HubError.internal("couldn't remove the note folder: \(error)")
+                }
+            } else {
+                FileHandle.standardError.write(
+                    Data(
+                        "hub: refusing to remove \(dir.lastPathComponent) for note \(id): folder is a symlink or belongs to another note\n"
+                            .utf8))
+            }
+        }
+        guard let tombstone = try catalog.deleteNote(id: id) else { throw HubError.noteNotFound }
+        return tombstone
+    }
+
+    /// `GET /v1/notes/{id}`: a live note, or `not_found`.
+    func liveNote(id rawID: String) throws -> HubNote {
+        guard let id = HubNames.sessionID(rawID), let note = try catalog.liveNote(id: id) else {
+            throw HubError.noteNotFound
+        }
+        return note
+    }
+
+    /// All live notes, newest `updated` first (for the macOS Notes window).
+    func allLiveNotes() throws -> [HubNote] {
+        try catalog.allLiveNotes()
     }
 }

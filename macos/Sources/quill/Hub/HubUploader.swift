@@ -185,10 +185,10 @@ actor HubUploader {
                     }
                     waiting += 1
                 }
-            } catch HubClient.Failure.unreachable(let why) {
+            } catch let error as HubClient.Failure where error.isTransientUnreachable {
                 // Once per outage, not once per retry.
                 if retryDelay == nil {
-                    FileHandle.standardError.write(Data("hub: \(client.base.absoluteString) unreachable: \(why)\n".utf8))
+                    FileHandle.standardError.write(Data("hub: \(client.base.absoluteString) \(error)\n".utf8))
                 }
                 publish(.waitingForHub(pending: pending.count))
                 return .unreachable
