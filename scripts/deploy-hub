@@ -1,0 +1,122 @@
+#!/bin/sh
+# Build quill for macOS, atomically install it where the LaunchAgent runs it,
+# restart the hub LaunchAgent, and verify the hub API responds.
+#
+#   ./scripts/deploy-hub
+#
+# Environment overrides:
+#   QUILL_INSTALL_DIR   override install directory (default: LaunchAgent binary's dir or ~/.local/bin)
+#   QUILL_LAUNCH_LABEL  LaunchAgent label (default: com.digimata.quill)
+set -eu
+
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+repo_root=$(dirname -- "$script_dir")
+label=${QUILL_LAUNCH_LABEL:-com.digimata.quill}
+plist="$HOME/Library/LaunchAgents/$label.plist"
+config_file="$HOME/.config/quill/config.json"
+uid=$(id -u)
+
+fail() {
+    printf '%s\n' "$@" >&2
+    exit 1
+}
+
+# 1. Resolve target binary path from the LaunchAgent plist when present so we
+# always replace the exact executable launchd runs.
+target=""
+if [ -n "${QUILL_INSTALL_DIR:-}" ]; then
+    target="$QUILL_INSTALL_DIR/quill"
+elif [ -f "$plist" ]; then
+    target=$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:0' "$plist" 2>/dev/null || true)
+fi
+if [ -z "$target" ]; then
+    target="$HOME/.local/bin/quill"
+fi
+install_dir=$(dirname -- "$target")
+
+# 2. Build the release binary.
+printf 'building quill release binary...\n'
+"$script_dir/build-macos"
+
+binary="$repo_root/macos/.build/release/quill"
+[ -x "$binary" ] || fail "release binary not found at $binary"
+
+# 3. Install atomically (never overwrite a running Mach-O in place on Apple Silicon).
+printf 'installing quill to %s...\n' "$target"
+mkdir -p "$install_dir"
+tmp="$target.new.$$"
+trap 'rm -f "$tmp"' EXIT
+install -m 755 "$binary" "$tmp"
+mv -f "$tmp" "$target"
+trap - EXIT
+
+# 4. Restart (or install and start) the LaunchAgent.
+if [ ! -f "$plist" ]; then
+    printf 'installing LaunchAgent (%s)...\n' "$label"
+    "$target" install --launch-at-login
+elif launchctl print "gui/$uid/$label" >/dev/null 2>&1; then
+    printf 'restarting %s...\n' "$label"
+    launchctl kickstart -k "gui/$uid/$label"
+else
+    printf 'bootstrapping %s...\n' "$label"
+    launchctl bootstrap "gui/$uid" "$plist"
+fi
+
+# 5. Verify the hub HTTP endpoints when hub.serve is enabled.
+hub_info=$(python3 - "$config_file" <<'PY'
+import json, os, sys
+p = sys.argv[1]
+if not os.path.exists(p):
+    print("false 8090")
+    raise SystemExit(0)
+cfg = json.load(open(p))
+hub = cfg.get("hub") or {}
+serve = "true" if hub.get("serve") else "false"
+port = int(hub.get("port") or 8090)
+print(f"{serve} {port}")
+PY
+)
+serve_enabled=$(printf '%s' "$hub_info" | awk '{print $1}')
+port=$(printf '%s' "$hub_info" | awk '{print $2}')
+
+if [ "$serve_enabled" != "true" ]; then
+    printf 'deployed %s (hub.serve is off in %s)\n' "$target" "$config_file"
+    exit 0
+fi
+
+health_url="http://127.0.0.1:$port/health"
+notes_url="http://127.0.0.1:$port/v1/notes?limit=1"
+printf 'waiting for hub at %s...\n' "$health_url"
+
+ok=0
+i=0
+while [ "$i" -lt 30 ]; do
+    health_body=$(curl -fsS --max-time 2 "$health_url" 2>/dev/null || true)
+    notes_code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 2 "$notes_url" 2>/dev/null || true)
+    if printf '%s' "$health_body" | grep -q '"quill-hub"' && [ "$notes_code" = "200" ]; then
+        ok=1
+        break
+    fi
+    i=$((i + 1))
+    sleep 0.5
+done
+
+if [ "$ok" -ne 1 ]; then
+    err_log=""
+    [ -f "$plist" ] && err_log=$(/usr/libexec/PlistBuddy -c 'Print :StandardErrorPath' "$plist" 2>/dev/null || true)
+    [ -n "$err_log" ] && [ -f "$err_log" ] && tail -n 20 "$err_log" >&2
+    fail "hub did not pass health + /v1/notes checks on 127.0.0.1:$port"
+fi
+
+pid=$(launchctl list | awk -v l="$label" '$3 == l { print $1 }')
+printf 'hub live · pid %s · %s\n' "${pid:-?}" "$health_body"
+printf 'verified GET %s → HTTP 200\n' "$notes_url"
+
+# Check Tailscale HTTPS exposure when tailscale CLI is available.
+if command -v tailscale >/dev/null 2>&1; then
+    ts_url=$(tailscale serve status 2>/dev/null | awk -v p=":$port" '/^https:\/\// { u=$1 } index($0, p) && u != "" { print u; exit }')
+    if [ -n "${ts_url:-}" ]; then
+        ts_code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 5 "$ts_url/v1/notes?limit=1" 2>/dev/null || true)
+        printf 'tailnet %s/v1/notes → HTTP %s\n' "$ts_url" "${ts_code:-err}"
+    fi
+fi

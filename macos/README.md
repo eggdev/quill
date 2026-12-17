@@ -180,6 +180,12 @@ HTTPS, once:
 tailscale serve --bg --https=8090 http://127.0.0.1:8090
 ```
 
+To rebuild, atomically install, restart the hub LaunchAgent, and verify the hub API (including `/v1/notes` and Tailnet reachability) in one step:
+
+```sh
+./scripts/deploy-hub
+```
+
 The hub keeps a catalog of sessions in
 `~/Library/Application Support/quill/hub.sqlite`. The session folders stay the
 source of truth: each has a `.hub.json` file that says which device sent it,
