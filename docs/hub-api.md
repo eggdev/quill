@@ -1,10 +1,11 @@
 # Quill hub API
 
-Version: `1` · Last updated: `2026.12.01`
+Version: `1` · Last updated: `2026.12.17`
 
-The hub is one always-on Mac that keeps every recording. Other devices
-(clients) upload finished recordings to it and read transcripts back from it.
-Decision record: [ADR-004](decisions/004-hub.md).
+The hub is one always-on Mac that keeps every recording and manual note. Other
+devices (clients) upload finished recordings, sync manual notes, and read
+transcripts back from it. Decision records: [ADR-004](decisions/004-hub.md),
+[ADR-006](decisions/006-notes.md).
 
 This file is the contract between the hub (`macos/`, `hub.serve`) and its
 clients (`macos/` with `hub.url`, and `ios/`). Change it before changing
@@ -59,6 +60,39 @@ either side.
 | `revision` | A hub-wide counter. Every change to a session gives it a new, higher `revision`. |
 | `speakers` | Names given to the transcript's speaker labels: label → name. Only labels the current transcript has. `{}` when no speaker has a name. See `PUT /v1/sessions/{id}/speakers`. |
 
+## 2a. Note object
+
+Manual notes live alongside recordings in `<recordings>/notes/` and share the
+hub's `catalog` id and monotonic `revision` counter.
+
+```json
+{
+  "id": "0B5C6E0E-6E0B-4B0C-9A39-1C5B0C2E7D11",
+  "name": "2026.12.17-1500-iphone",
+  "device": { "id": "7F1D…", "name": "iPhone", "kind": "iphone" },
+  "title": "Project ideas",
+  "body": "First line\nSecond line",
+  "preview": "First line Second line",
+  "created": "2026-12-17T20:00:00Z",
+  "updated": "2026-12-17T20:02:11Z",
+  "revision": 43,
+  "deleted": false
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `id` | Upper-case UUID string the client makes before its first save. It never changes. |
+| `name` | The note's folder name under `notes/` on the hub. Unique among live notes. Display only. |
+| `device` | The device that created the note (`id`, `name`, `kind`: `mac` or `iphone`). |
+| `title` | Optional single-line title, trimmed of white space, or `null`. At most 200 characters, with no line breaks or control characters. |
+| `body` | The note's UTF-8 Markdown / plain text body. Empty when `deleted` is `true`. |
+| `preview` | The first 200 characters of `body` with white space collapsed to single spaces. Empty when `body` is empty or `deleted` is `true`. |
+| `created` | ISO 8601 UTC timestamp when the note was created. |
+| `updated` | ISO 8601 UTC timestamp when the note was last modified or deleted. |
+| `revision` | The hub-wide monotonic counter shared with sessions. Every create, content change, or delete gives the note a new, higher `revision`. |
+| `deleted` | `true` for a tombstone returned after `DELETE /v1/notes/{id}`, else `false`. |
+
 ## 3. Endpoints
 
 ### `GET /health`
@@ -98,9 +132,11 @@ for transcription.
 ```
 
 - `name` is the client's local folder name: letters, digits, `.`, `_` and `-`
-  only, with no leading `.`. The hub derives its own unique folder name from
-  it (it adds a short device tag when the name has none, and a counter on a
-  collision). A name ending in `-iphone` or `-iphone-N` already has a tag.
+  only, with no leading `.`. The name `"notes"` (case-insensitive) is reserved
+  for manual notes and rejected with `400 bad_request`. The hub derives its own
+  unique folder name from it (it adds a short device tag when the name has none,
+  and a counter on a collision). A name ending in `-iphone` or `-iphone-N`
+  already has a tag.
 - `files` lists every segment file in `meta` with its size in bytes. Every
   segment that `meta` names must be uploaded: a client that no longer has one
   of them cannot commit the session (partial sessions are not supported in
@@ -113,8 +149,9 @@ for transcription.
   `files` (a size mismatch counts as missing). The client uploads those files
   again and repeats the commit.
 - `400 bad_request` when the body does not decode, `id` is not a UUID, `name`
-  has other characters, `meta.schema_version` is below 2, or `files` does not
-  cover every segment in `meta`.
+  has other characters or is the reserved `"notes"` (case-insensitive),
+  `meta.schema_version` is below 2, or `files` does not cover every segment in
+  `meta`.
 - `400 bad_file_name` when `meta` names a segment file that breaks the file
   name rule above.
 
@@ -230,6 +267,79 @@ Every name given to a speaker in any session, for clients to suggest:
 `last_seen`, newest first. Names that differ only in letter case count as
 one name, written as in the newest session.
 
+### `GET /v1/notes?after={revision}&limit={n}`
+
+Lists notes in ascending `revision` order. `after` defaults to `0`; `limit`
+defaults to `500`, which is also the maximum.
+
+```json
+{ "notes": [ { "…": "note object" } ], "revision": 43, "catalog": "5E2A9C1D-3F4B-4E8A-9B6C-7D1E2F3A4B5C" }
+```
+
+- Uses the same `revision`, `catalog`, paging, and rebuilt-catalog rules as
+  `GET /v1/sessions`.
+- When `after` is `0`, only live notes (`deleted: false`) are returned. When
+  `after` is greater than `0`, tombstones (`deleted: true`) with
+  `revision > after` are included so syncing clients remove deleted notes.
+- `400 bad_request` when `after` or `limit` is not a whole number, or `limit`
+  is `0`.
+
+### `GET /v1/notes/{id}`
+
+`200` with the live note object. `404 not_found` when `{id}` is not a UUID, is
+unknown, or has been deleted.
+
+### `GET /v1/notes/{id}/note.md`
+
+`200 text/markdown; charset=utf-8` with the note's `note.md` body.
+`404 not_found` when `{id}` is not a UUID, is unknown, or has been deleted.
+
+### `PUT /v1/notes/{id}`
+
+Creates or updates a manual note. Idempotent by `{id}`.
+
+```json
+{
+  "title": "Project ideas",
+  "body": "First line\nSecond line",
+  "created": "2026-12-17T20:00:00Z",
+  "device": { "id": "7F1D…", "name": "iPhone", "kind": "iphone" }
+}
+```
+
+- `{id}` is an upper-case UUID string made by the client. `400 bad_request`
+  when it is not a UUID.
+- Maximum request body size is `2 MiB`; larger requests are rejected with
+  `400 bad_request`.
+- `title` is optional (`null` or omitted means untitled). It is trimmed of
+  white space at both ends; an empty string becomes `null`.
+- `body` is required. Both trimmed `title` and trimmed `body` cannot be empty.
+- `created` is optional strict ISO 8601 / RFC 3339 date-time on create
+  (`YYYY-MM-DDTHH:MM:SS[.fff](Z|±HH:MM)` with a valid calendar date and no
+  trailing text; defaults to the hub's current UTC time) and preserved on
+  update.
+- `device` is required on create and preserved on update (optional on update).
+- `201` with the note object when the note is created.
+- `200` with the note object when an existing note is updated (unchanged
+  content returns `200` without bumping `revision`).
+- `400 bad_title` when trimmed `title` is longer than 200 characters (grapheme
+  clusters) or has a line break or control character (Unicode category Cc,
+  U+2028 or U+2029; format characters Cf are allowed).
+- `400 empty_note` when both trimmed `title` and trimmed `body` are empty.
+- `400 bad_request` when the body exceeds `2 MiB` or does not decode, `{id}` is
+  not a UUID, `device` is missing on create, or `created` is not strict ISO 8601.
+- `409 already_deleted` when `{id}` was previously deleted.
+
+### `DELETE /v1/notes/{id}`
+
+Deletes a manual note: removes its folder from `<recordings>/notes/` and
+records a tombstone with a new `revision`.
+
+- `200` with the tombstone note object (`deleted: true`). Deleting an
+  already-deleted note returns `200` with its existing tombstone without
+  bumping `revision`.
+- `404 not_found` when `{id}` is not a UUID or is unknown.
+
 ## 4. Client rules
 
 - A client keeps a recording until the commit returns `200` or `201`. Only
@@ -244,6 +354,12 @@ one name, written as in the newest session.
 - A client finds new and changed sessions with `GET /v1/sessions?after=`. It
   does not poll single sessions on a timer, except a Mac client that waits for
   the transcript of a recording it just sent.
+
+- A client makes a note's `id` once, stores unsent edits locally so creating
+  and editing work offline, and retries `PUT /v1/notes/{id}` or
+  `DELETE /v1/notes/{id}` when the hub is reachable.
+- A client finds new, edited, and deleted notes with `GET /v1/notes?after=`,
+  using the same `catalog` id check as `GET /v1/sessions?after=`.
 
 ## 5. Reserved
 

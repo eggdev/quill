@@ -21,6 +21,13 @@ final class HubCatalog: Sendable {
         var transcriptHash: String? = nil
     }
 
+    /// A catalog row for a manual note: the API's note object plus a SHA-256
+    /// fingerprint of canonical title + body.
+    struct NoteEntry: Equatable, Sendable {
+        var note: HubNote
+        var contentHash: String? = nil
+    }
+
     static let defaultPath = Config.supportDir.appendingPathComponent("hub.sqlite")
 
     let path: URL
@@ -89,6 +96,24 @@ final class HubCatalog: Sendable {
             try db.alter(table: "sessions") { t in
                 t.add(column: "transcript_hash", .text)
             }
+        }
+        migrator.registerMigration("v5-notes") { db in
+            try db.create(table: "notes") { t in
+                t.primaryKey("id", .text)
+                t.column("name", .text).notNull()
+                t.column("device_id", .text).notNull()
+                t.column("device_name", .text).notNull()
+                t.column("device_kind", .text).notNull()
+                t.column("title", .text)
+                t.column("body", .text).notNull()
+                t.column("preview", .text).notNull()
+                t.column("created", .text).notNull()
+                t.column("updated", .text).notNull()
+                t.column("revision", .integer).notNull().unique()
+                t.column("deleted", .integer).notNull().defaults(to: 0)
+                t.column("content_hash", .text)
+            }
+            try db.execute(sql: "CREATE UNIQUE INDEX notes_live_name ON notes(name) WHERE deleted = 0")
         }
         return migrator
     }
@@ -264,6 +289,198 @@ final class HubCatalog: Sendable {
         var a = a
         a.session.revision = b.session.revision
         a.session.updated = b.session.updated
+        return a == b
+    }
+
+    // MARK: - Notes
+
+    /// Any note row (including tombstones), or nil when unknown.
+    func note(id: String) throws -> HubNote? {
+        try db.read { try Self.fetchOneNote($0, "id = ?", [id])?.note }
+    }
+
+    /// Only a live (`deleted == false`) note row, or nil when unknown or deleted.
+    func liveNote(id: String) throws -> HubNote? {
+        try db.read { try Self.fetchOneNote($0, "id = ? AND deleted = 0", [id])?.note }
+    }
+
+    /// Only a live (`deleted == false`) note row with folder `name`, or nil.
+    func liveNote(named name: String) throws -> HubNote? {
+        try db.read { try Self.fetchOneNote($0, "name = ? AND deleted = 0", [name])?.note }
+    }
+
+    /// Live note entry (including `contentHash`), or nil when unknown or deleted.
+    func liveNoteEntry(id: String) throws -> NoteEntry? {
+        try db.read { try Self.fetchOneNote($0, "id = ? AND deleted = 0", [id]) }
+    }
+
+    /// All live notes, newest `updated` first.
+    func allLiveNotes() throws -> [HubNote] {
+        try db.read { db in
+            try Row.fetchAll(db, sql: "SELECT * FROM notes WHERE deleted = 0 ORDER BY updated DESC, revision DESC")
+                .map { try Self.noteEntry(from: $0).note }
+        }
+    }
+
+    /// One page of `GET /v1/notes`: live notes when `after == 0`, or all rows
+    /// (including tombstones) with `revision > after` when `after > 0`, paired
+    /// with the hub's current counter in the same transaction.
+    func notesPage(after revision: Int64, limit: Int) throws -> (notes: [HubNote], revision: Int64) {
+        try db.read { db in
+            let rows: [Row]
+            if revision == 0 {
+                rows = try Row.fetchAll(
+                    db, sql: "SELECT * FROM notes WHERE deleted = 0 ORDER BY revision LIMIT ?",
+                    arguments: [limit]
+                )
+            } else {
+                rows = try Row.fetchAll(
+                    db, sql: "SELECT * FROM notes WHERE revision > ? ORDER BY revision LIMIT ?",
+                    arguments: [revision, limit]
+                )
+            }
+            let notes = try rows.map { try Self.noteEntry(from: $0).note }
+            let current = try Int64.fetchOne(db, sql: "SELECT revision FROM hub_state WHERE id = 1") ?? 0
+            return (notes, current)
+        }
+    }
+
+    /// Live note folder names, used to avoid folder-name collisions.
+    func liveNoteNames() throws -> Set<String> {
+        try db.read { Set(try String.fetchAll($0, sql: "SELECT name FROM notes WHERE deleted = 0")) }
+    }
+
+    /// Insert or update a live note row. If an existing live row has identical
+    /// content (`title`, `body`, `created`, `device`, `name`, `contentHash`),
+    /// keeps its existing `revision` and `updated` without bumping `revision`.
+    /// If a different live row currently holds `entry.note.name`, tombstones
+    /// that displaced row in the same transaction first so incremental clients
+    /// learn about its removal and `notes_live_name` stays satisfied.
+    /// When changed or new, bumps `hub_state.revision` and preserves
+    /// `entry.note.updated` if non-empty, else stamps `now()`.
+    @discardableResult
+    func saveNote(_ entry: NoteEntry) throws -> HubNote {
+        try db.write { db in
+            let existing = try Self.fetchOneNote(db, "id = ?", [entry.note.id])
+            if let existing, !existing.note.deleted, Self.sameNoteContent(existing, entry) {
+                return existing.note
+            }
+            if let displaced = try Self.fetchOneNote(
+                db, "name = ? AND id != ? AND deleted = 0", [entry.note.name, entry.note.id])
+            {
+                _ = try self.tombstone(displaced.note, in: db)
+            }
+            try db.execute(sql: "UPDATE hub_state SET revision = revision + 1 WHERE id = 1")
+            var note = entry.note
+            note.deleted = false
+            note.revision = try Int64.fetchOne(db, sql: "SELECT revision FROM hub_state WHERE id = 1") ?? 0
+            if note.updated.isEmpty {
+                note.updated = ISO8601DateFormatter().string(from: now())
+            }
+            try db.execute(
+                sql: """
+                    INSERT INTO notes
+                    (id, name, device_id, device_name, device_kind, title, body, preview, created, updated,
+                     revision, deleted, content_hash)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                        name = excluded.name,
+                        device_id = excluded.device_id,
+                        device_name = excluded.device_name,
+                        device_kind = excluded.device_kind,
+                        title = excluded.title,
+                        body = excluded.body,
+                        preview = excluded.preview,
+                        created = excluded.created,
+                        updated = excluded.updated,
+                        revision = excluded.revision,
+                        deleted = 0,
+                        content_hash = excluded.content_hash
+                    """,
+                arguments: [
+                    note.id, note.name, note.device.id, note.device.name, note.device.kind.rawValue,
+                    note.title, note.body, note.preview, note.created, note.updated, note.revision,
+                    entry.contentHash,
+                ])
+            return note
+        }
+    }
+
+    /// Mark a note as deleted (tombstone). Returns nil if unknown; returns the
+    /// existing tombstone without bumping revision if already deleted.
+    @discardableResult
+    func deleteNote(id: String) throws -> HubNote? {
+        try db.write { db in
+            guard let existing = try Self.fetchOneNote(db, "id = ?", [id]) else { return nil }
+            if existing.note.deleted { return existing.note }
+            return try self.tombstone(existing.note, in: db)
+        }
+    }
+
+    /// Mark any currently live note in SQLite whose `id` is not in `liveIDs`
+    /// as deleted (tombstone with a new revision).
+    func reconcileRemovedNotes(keeping liveIDs: Set<String>) throws {
+        try db.write { db in
+            let live = try Row.fetchAll(db, sql: "SELECT * FROM notes WHERE deleted = 0 ORDER BY revision")
+                .map { try Self.noteEntry(from: $0).note }
+            for note in live where !liveIDs.contains(note.id) {
+                _ = try self.tombstone(note, in: db)
+            }
+        }
+    }
+
+    private func tombstone(_ note: HubNote, in db: Database) throws -> HubNote {
+        try db.execute(sql: "UPDATE hub_state SET revision = revision + 1 WHERE id = 1")
+        let rev = try Int64.fetchOne(db, sql: "SELECT revision FROM hub_state WHERE id = 1") ?? 0
+        let updated = ISO8601DateFormatter().string(from: now())
+        var dead = note
+        dead.title = nil
+        dead.body = ""
+        dead.preview = ""
+        dead.updated = updated
+        dead.revision = rev
+        dead.deleted = true
+        try db.execute(
+            sql: """
+                UPDATE notes
+                SET title = NULL, body = '', preview = '', updated = ?, revision = ?, deleted = 1, content_hash = NULL
+                WHERE id = ?
+                """,
+            arguments: [updated, rev, dead.id])
+        return dead
+    }
+
+    private static func fetchOneNote(_ db: Database, _ condition: String, _ arguments: StatementArguments) throws -> NoteEntry? {
+        try Row.fetchOne(db, sql: "SELECT * FROM notes WHERE \(condition)", arguments: arguments).map(noteEntry(from:))
+    }
+
+    private static func noteEntry(from row: Row) throws -> NoteEntry {
+        let kind: String = row["device_kind"]
+        guard let deviceKind = HubDevice.Kind(rawValue: kind) else {
+            throw DatabaseError(message: "unknown device kind \(kind)")
+        }
+        let deletedInt: Int = row["deleted"]
+        return NoteEntry(
+            note: HubNote(
+                id: row["id"],
+                name: row["name"],
+                device: HubDevice(id: row["device_id"], name: row["device_name"], kind: deviceKind),
+                title: row["title"],
+                body: row["body"],
+                preview: row["preview"],
+                created: row["created"],
+                updated: row["updated"],
+                revision: row["revision"],
+                deleted: deletedInt != 0
+            ),
+            contentHash: row["content_hash"]
+        )
+    }
+
+    private static func sameNoteContent(_ a: NoteEntry, _ b: NoteEntry) -> Bool {
+        var a = a
+        a.note.revision = b.note.revision
+        a.note.updated = b.note.updated
         return a == b
     }
 }

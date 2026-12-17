@@ -12,8 +12,9 @@ enum HubNames {
     }
 
     /// A client's folder name, used as the base of the hub's folder name.
+    /// `"notes"` is reserved for manual notes (ADR-006).
     static func isValidFolder(_ name: String) -> Bool {
-        isPlain(name)
+        isPlain(name) && name.lowercased() != "notes"
     }
 
     /// The canonical form of a session id, or nil when it is not a UUID.
@@ -75,8 +76,14 @@ struct HubError: Error, Equatable, CustomStringConvertible {
         .init(status: 400, code: "bad_file_name", message: "not a segment file name: \(name)")
     }
     static let notFound = HubError(status: 404, code: "not_found", message: "no such session")
+    static let noteNotFound = HubError(status: 404, code: "not_found", message: "no such note")
     static let notReady = HubError(status: 404, code: "not_ready", message: "the session is not transcribed yet")
     static let alreadyCommitted = HubError(status: 409, code: "already_committed", message: "the session was committed before")
+    static let alreadyDeleted = HubError(status: 409, code: "already_deleted", message: "the note was deleted")
+    static let badTitle = HubError(
+        status: 400, code: "bad_title",
+        message: "the title is longer than \(NoteFile.maxTitleLength) characters or has a line break or control character")
+    static let emptyNote = HubError(status: 400, code: "empty_note", message: "note must have a title or body")
     static func missingFiles(_ names: [String]) -> HubError {
         .init(
             status: 409, code: "missing_files", message: "upload these files again: \(names.joined(separator: ", "))",

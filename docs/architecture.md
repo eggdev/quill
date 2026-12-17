@@ -115,10 +115,12 @@ transcripts back. A client never transcribes; when the hub can't be reached,
 it keeps the session and tries again later.
 
 On the hub, the session folders stay the source of truth. Each folder holds a
-`.hub.json` file with the session id and the device that sent it. The SQLite
-catalog (`hub.sqlite`) is an index of the folders that the hub rebuilds at
-every start; a hub-wide revision counter tells clients what changed. A Mac
-with neither key set works alone, as before.
+`.hub.json` file with the session id and the device that sent it. Manual notes
+live alongside recordings in `<recordings>/notes/`, each with `note.md` and
+`note.json` ([ADR-006](decisions/006-notes.md)). The SQLite catalog
+(`hub.sqlite`) is an index of both folders that the hub rebuilds at every
+start; a hub-wide revision counter tells clients what changed. A Mac with
+neither key set works alone, as before.
 
 ## Build and release boundaries
 
@@ -137,3 +139,5 @@ portable executable.
 | [ADR-002](decisions/002-ios-capture-companion.md) | Active, hand-off replaced by ADR-004 | An iPhone app records the microphone; the Mac transcribes and keeps every recording. |
 | [ADR-003](decisions/003-remote-transcription-server.md) | Active | Optional Nemotron transcription with speaker labels on a GPU host on the user's network. |
 | [ADR-004](decisions/004-hub.md) | Active | One always-on hub Mac keeps every recording, transcribes, and serves an HTTP API over Tailscale; other devices upload and read. |
+| [ADR-005](decisions/005-speaker-names.md) | Active | Per-session speaker names stored in `speakers.json`, keeping `transcript.json` labels canonical. |
+| [ADR-006](decisions/006-notes.md) | Active | Manual notes stored alongside recordings in `<recordings>/notes/` (`note.md` + `note.json`), synced via the hub API. |

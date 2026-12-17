@@ -8,7 +8,7 @@ struct QuillApp: App {
 
     var body: some Scene {
         WindowGroup {
-            RecordingView(recorder: .shared)
+            RootView(recorder: .shared)
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { Task { await Recorder.shared.becameActive() } }

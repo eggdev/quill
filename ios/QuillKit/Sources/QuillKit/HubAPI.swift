@@ -87,6 +87,29 @@ public struct HubAPI: Sendable {
         request("v1/people")
     }
 
+    public func notes(after revision: Int, limit: Int = HubAPI.pageLimit) -> URLRequest {
+        request(
+            "v1/notes",
+            query: [URLQueryItem(name: "after", value: String(revision)), URLQueryItem(name: "limit", value: String(limit))])
+    }
+
+    public func note(id: String) -> URLRequest {
+        request("v1/notes/\(id)")
+    }
+
+    public func putNote(id: String, upsert: HubNoteUpsert) -> URLRequest {
+        var r = request("v1/notes/\(id)", method: "PUT")
+        r.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        r.httpBody = try? encoder.encode(upsert)
+        return r
+    }
+
+    public func deleteNote(id: String) -> URLRequest {
+        request("v1/notes/\(id)", method: "DELETE")
+    }
+
     private func request(_ path: String, method: String = "GET", query: [URLQueryItem] = []) -> URLRequest {
         var c = URLComponents(url: base, resolvingAgainstBaseURL: false)!
         c.path = c.path + "/" + path
@@ -176,6 +199,29 @@ public enum HubResponse {
         case failed(status: Int)
     }
 
+    public enum NoteSave: Equatable, Sendable {
+        case saved(HubNote)
+        /// Title is too long or has a line break or control character.
+        case badTitle
+        /// Both trimmed title and trimmed body are empty.
+        case emptyNote
+        /// The note was already deleted on the hub.
+        case alreadyDeleted
+        /// The hub answered 404 (older hub without `/v1/notes`).
+        case unsupported
+        /// Another 4xx refusal, with the hub's message or code.
+        case rejected(String)
+        /// Anything else: a 5xx, a proxy's page, a 200/201 without the note.
+        case failed(status: Int)
+    }
+
+    public enum NoteDelete: Equatable, Sendable {
+        case deleted(HubNote)
+        case notFound
+        case unsupported
+        case failed(status: Int)
+    }
+
     /// A 200 counts only when the hub says it stored this file at this
     /// size: anything at a wrong address can answer 200.
     public static func upload(status: Int, body: Data, file: String, bytes: Int64) -> Upload {
@@ -236,5 +282,43 @@ public enum HubResponse {
             health.ok, health.service == "quill-hub"
         else { return .notAHub }
         return .ok
+    }
+
+    /// `PUT /v1/notes/{id}`. A 200 or 201 counts only with the saved note in
+    /// the body matching `noteID`.
+    public static func noteSave(status: Int, body: Data, noteID: String) -> NoteSave {
+        if status == 200 || status == 201 {
+            guard let note = try? JSONDecoder().decode(HubNote.self, from: body),
+                note.id.caseInsensitiveCompare(noteID) == .orderedSame
+            else { return .failed(status: status) }
+            return .saved(note)
+        }
+        let error = try? JSONDecoder().decode(HubErrorBody.self, from: body)
+        switch (status, error?.error) {
+        case (400, "bad_title"): return .badTitle
+        case (400, "empty_note"): return .emptyNote
+        case (409, "already_deleted"): return .alreadyDeleted
+        case (404, _): return .unsupported
+        case (400..<500, let code?): return .rejected(error?.message ?? code)
+        default: return .failed(status: status)
+        }
+    }
+
+    /// `DELETE /v1/notes/{id}`. A 200 counts only with the deleted tombstone
+    /// matching `noteID`; a 404 counts as `notFound` only with the hub's JSON
+    /// error body so an older hub or proxy 404 is treated as `unsupported`.
+    public static func noteDelete(status: Int, body: Data, noteID: String) -> NoteDelete {
+        if status == 200 {
+            guard let note = try? JSONDecoder().decode(HubNote.self, from: body),
+                note.id.caseInsensitiveCompare(noteID) == .orderedSame,
+                note.deleted
+            else { return .failed(status: 200) }
+            return .deleted(note)
+        }
+        if status == 404 {
+            let error = try? JSONDecoder().decode(HubErrorBody.self, from: body)
+            return error?.error == "not_found" ? .notFound : .unsupported
+        }
+        return .failed(status: status)
     }
 }
